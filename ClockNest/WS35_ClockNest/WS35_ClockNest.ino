@@ -79,6 +79,12 @@
   the display controller sleeps and the processor drops to 80 MHz; the
   `power` command shows time asleep and what woke it.
 
+  USB / WIRELESS CHARGER: the screen fades out after 10 min idle (none if
+  the sleep time is "Never"; not in USB drive mode). Wi-Fi stays on, and a
+  Nest change lights the screen for 10 s with a notice: heating / cooling
+  on or off, mode (Heat / Cool / Auto / Off / Eco) or set temperature.
+  A touch, the alarm or unplugging brings back the normal screen.
+
   TIME: NTP at power-up and every 24 h (Wi-Fi stays connected for the Nest
   and weather); the RTC keeps time through power cuts. US Pacific + DST.
 
@@ -281,6 +287,18 @@ struct NestState {                      // what the Nest task last read
   char  error[64] = "";
 };
 
+struct NestNotice {
+  int  kind = 0;                         // 0 heating/cooling, 1 mode, 2 set temperature
+  char title[24] = "";                   // big line ("HEATING ON", "COOL", "SET TO 72*")
+  char big[12] = "";                     // set temperature inside the ring (kind 2)
+  char l2[32] = "", l3[32] = "";         // smaller lines under the title
+  uint16_t col = 0xFFFF;                 // title + ring colour
+  int  icon = 0;                         // 0 none, 1 flame, 2 snow, 3 flame+snow, 4 ECO, 5 OFF, 6 big temp
+  uint16_t iconCol = 0xFFFF;
+};
+
+struct NestSnap { bool valid = false; char mode[12] = "", hvac[12] = ""; bool eco = false; String heat, cool; };
+
 LGFX lcd;
 LGFX_Sprite frame(&lcd);                // 320 x 480 off-screen frame in PSRAM
 int W = 320, H = 480;                    // current frame size (480 x 320 when sideways)
@@ -399,6 +417,15 @@ float motRefX = 0, motRefY = 0, motRefZ = 0;   // which way gravity pointed when
 unsigned long statAsleepMs = 0, statSleepStart = 0;
 uint32_t statWakeTouch = 0, statWakeMotion = 0, statWakeAlarm = 0, statWakeUsb = 0;
 bool sleeping = false, sleptWifi = false, sleptBt = false;
+// sleep on USB / wireless charger: always after 10 min idle (unless sleep is set to
+//   "Never"); Wi-Fi stays on so the Nest is still read, and a Nest change lights
+//   the screen for 10 s with a notice (heating/cooling on/off, mode, set temperature)
+const unsigned long USB_SLEEP_MS = 10UL * 60UL * 1000UL;
+const unsigned long NOTICE_MS = 10000;
+bool sleepOnBattery = true;              // the power source when it went to sleep
+unsigned long noticeUntil = 0;           // Nest notice showing while asleep (0 = none)
+unsigned long noticeStart = 0;
+uint32_t statWakeNest = 0;               // Nest notices shown
 
 const char* TZ_INFO = "PST8PDT,M3.2.0,M11.1.0";   // US Pacific with DST
 const char* NTP1 = "pool.ntp.org";
@@ -4477,8 +4504,9 @@ void fadeBacklight(int from, int to, int ms) {
 
 void updateClock(bool force);
 
-// goSleep(): Battery sleep: back to the clock face, fade the backlight out, and switch
-//   off Wi-Fi / Bluetooth unless set to stay on. Drawing stops while asleep.
+// goSleep(): Sleep (battery: chosen idle time; USB: 10 min): back to the clock face,
+//   fade the backlight out, and switch off Wi-Fi (battery only) / Bluetooth unless
+//   set to stay on. Drawing stops while asleep (except a Nest notice on USB).
 bool imuRead();
 void goSleep() {
   if (screen != SCREEN_FACE) closeSettings();
@@ -4486,7 +4514,10 @@ void goSleep() {
   sleeping = true;
   if (imuOk && imuRead()) { motRefX = accX; motRefY = accY; motRefZ = accZ; }   // "still" position
   sleptWifi = sleptBt = false;
-  if (wifiOn && !keepWifiAsleep) { WiFi.disconnect(true); WiFi.mode(WIFI_OFF); sleptWifi = true; }
+  sleepOnBattery = batPresent && !usbIn;
+  noticeUntil = 0;
+  // on USB Wi-Fi always stays on: the Nest is still read for the change notices
+  if (wifiOn && !keepWifiAsleep && sleepOnBattery) { WiFi.disconnect(true); WiFi.mode(WIFI_OFF); sleptWifi = true; }
   if (btOn && !keepBtAsleep) { bleStop(); sleptBt = true; }
   // save power while dark: display controller into its sleep mode, and the
   // processor down from 240 to 80 MHz (Wi-Fi, SPI, I2C, I2S and USB all
@@ -4516,6 +4547,211 @@ void wakeUp() {
   sleptWifi = sleptBt = false;
   lastTouchMs = millis();
   Serial.println("Wake");
+}
+
+// ============================================================================
+// NEST CHANGE NOTICE (asleep on USB / charger)
+// ----------------------------------------------------------------------------
+// nestChangeCheck() compares each new Nest reading with the last one (in the
+// units shown, so a tiny Celsius wobble is not a change). When something
+// changed while asleep on USB, the screen lights for 10 s with a notice:
+//   heating / cooling started or stopped  >  mode changed  >  set temperature
+// '*' in notice text is drawn as a small degree circle (the fonts have none).
+// ============================================================================
+NestNotice notice;                       // what the notice shows
+NestSnap nestBase;                       // the last reading compared against
+
+// modeName(): The mode as the screen shows it: HEAT COOL AUTO OFF ECO.
+const char* modeName(const NestSnap& s) {
+  if (s.eco) return "ECO";
+  if (!strcmp(s.mode, "HEATCOOL")) return "AUTO";
+  return s.mode[0] ? s.mode : "OFF";
+}
+// modeSet(): The set temperature for the mode ("72*", "68*-75*", "" for OFF / ECO).
+String modeSet(const NestSnap& s) {
+  if (s.eco) return "";
+  if (!strcmp(s.mode, "HEAT")) return s.heat + "*";
+  if (!strcmp(s.mode, "COOL")) return s.cool + "*";
+  if (!strcmp(s.mode, "HEATCOOL")) return s.heat + "*-" + s.cool + "*";
+  return "";
+}
+uint16_t modeColor(const NestSnap& s) {
+  if (s.eco) return C_OK;
+  if (!strcmp(s.mode, "HEAT")) return C_HEAT;
+  if (!strcmp(s.mode, "COOL")) return C_COOL;
+  if (!strcmp(s.mode, "HEATCOOL")) return 0xFFFF;
+  return C_DIM;
+}
+
+// nestChangeCheck(): Called when new Nest data arrives. Fills 'notice' and returns
+//   true when heating/cooling, the mode or the set temperature changed.
+bool nestChangeCheck() {
+  NestState s;
+  xSemaphoreTake(nestLock, portMAX_DELAY);
+  s = nest;
+  xSemaphoreGive(nestLock);
+  if (!s.valid || s.error[0]) return false;            // only compare good readings
+  NestSnap n;
+  n.valid = true;
+  strlcpy(n.mode, s.mode, sizeof(n.mode));
+  strlcpy(n.hvac, s.hvac[0] ? s.hvac : "OFF", sizeof(n.hvac));
+  n.eco = !strcmp(s.eco, "MANUAL_ECO");
+  n.heat = fmtTemp(s.heatC, s.scaleF);
+  n.cool = fmtTemp(s.coolC, s.scaleF);
+  NestSnap o = nestBase;
+  nestBase = n;
+  if (!o.valid) return false;                          // first reading: nothing to compare
+  String inside = "Inside " + fmtTemp(s.ambientC, s.scaleF) + "*";
+  String set = modeSet(n);
+  NestNotice nn;
+  if (strcmp(n.hvac, o.hvac)) {                        // heating / cooling started or stopped
+    nn.kind = 0;
+    bool heatOn = !strcmp(n.hvac, "HEATING"), coolOn = !strcmp(n.hvac, "COOLING");
+    if (heatOn || coolOn) {
+      strlcpy(nn.title, heatOn ? "HEATING ON" : "COOLING ON", sizeof(nn.title));
+      nn.col = nn.iconCol = heatOn ? C_HEAT : C_COOL;
+      nn.icon = heatOn ? 1 : 2;
+    } else {
+      bool wasCool = !strcmp(o.hvac, "COOLING");
+      strlcpy(nn.title, wasCool ? "COOLING OFF" : "HEATING OFF", sizeof(nn.title));
+      nn.col = 0xFFFF; nn.iconCol = 0x5ACB;
+      nn.icon = wasCool ? 2 : 1;
+    }
+    if (set.length()) snprintf(nn.l2, sizeof(nn.l2), "Set to %s", set.c_str());
+    strlcpy(set.length() ? nn.l3 : nn.l2, inside.c_str(), sizeof(nn.l3));
+  } else if (strcmp(n.mode, o.mode) || n.eco != o.eco) {   // mode changed
+    nn.kind = 1;
+    const char* m = modeName(n);
+    strlcpy(nn.title, m, sizeof(nn.title));
+    nn.col = nn.iconCol = modeColor(n);
+    if (n.eco) nn.icon = 4;
+    else if (!strcmp(n.mode, "HEAT")) nn.icon = 1;
+    else if (!strcmp(n.mode, "COOL")) nn.icon = 2;
+    else if (!strcmp(n.mode, "HEATCOOL")) nn.icon = 3;
+    else nn.icon = 5;
+    if (set.length()) snprintf(nn.l2, sizeof(nn.l2), "Set to %s", set.c_str());
+    strlcpy(set.length() ? nn.l3 : nn.l2, inside.c_str(), sizeof(nn.l3));
+  } else if (set.length() && set != modeSet(o)) {     // set temperature changed
+    nn.kind = 2;
+    snprintf(nn.title, sizeof(nn.title), "SET TO %s", set.c_str());
+    nn.col = nn.iconCol = modeColor(n);
+    nn.icon = 6;
+    // one number in the ring (the one that moved, for AUTO)
+    String b = !strcmp(n.mode, "COOL") ? n.cool : !strcmp(n.mode, "HEAT") ? n.heat
+             : (n.cool != o.cool ? n.cool : n.heat);
+    snprintf(nn.big, sizeof(nn.big), "%s*", b.c_str());
+    String mm = !strcmp(n.mode, "HEATCOOL") ? "Auto" : !strcmp(n.mode, "COOL") ? "Cool" : "Heat";
+    snprintf(nn.l2, sizeof(nn.l2), "was %s - %s", modeSet(o).c_str(), mm.c_str());
+    strlcpy(nn.l3, inside.c_str(), sizeof(nn.l3));
+  } else return false;
+  notice = nn;
+  Serial.printf("Nest change: %s | %s | %s\n", nn.title, nn.l2, nn.l3);
+  return true;
+}
+
+// textWidthDeg(): Width of text with '*' drawn as a degree circle, in the current font.
+int degR() { return max(2, (int)frame.fontHeight() / 9); }
+int textWidthDeg(const String& t) {
+  int w = 0, start = 0;
+  for (int i = 0; i <= (int)t.length(); i++) {
+    if (i == (int)t.length() || t[i] == '*') {
+      if (i > start) w += frame.textWidth(t.substring(start, i));
+      if (i < (int)t.length()) w += degR() * 2 + 4;
+      start = i + 1;
+    }
+  }
+  return w;
+}
+// drawFit(): Draws one line in the first font that fits in maxW (stepping down), centred
+//   on x (centre = true) or starting at x, vertically centred on y.
+void drawFit(const String& t, int x, int y, int maxW, bool centre, uint16_t c,
+             const lgfx::IFont* f1, const lgfx::IFont* f2, const lgfx::IFont* f3) {
+  const lgfx::IFont* fs[3] = { f1, f2, f3 };
+  int w = 0;
+  for (int i = 0; i < 3; i++) {
+    if (!fs[i]) continue;
+    frame.setFont(fs[i]);
+    w = textWidthDeg(t);
+    if (w <= maxW) break;
+  }
+  int fh = frame.fontHeight(), r = degR();
+  int px = centre ? x - w / 2 : x, start = 0;
+  frame.setTextColor(c);
+  frame.setTextDatum(middle_left);
+  for (int i = 0; i <= (int)t.length(); i++) {
+    if (i == (int)t.length() || t[i] == '*') {
+      if (i > start) { String seg = t.substring(start, i); frame.drawString(seg, px, y); px += frame.textWidth(seg); }
+      if (i < (int)t.length()) {
+        for (int k = 0; k < (r > 3 ? 2 : 1); k++) frame.drawCircle(px + 2 + r, y - fh / 2 + r + 2, r - k, c);
+        px += r * 2 + 4;
+      }
+      start = i + 1;
+    }
+  }
+}
+
+// renderNotice(): The notice screen: time, a ring with an icon, the change in words,
+//   and a bar counting down the 10 s. Portrait 320 x 480 or sideways 480 x 320.
+void renderNotice() {
+  bool side = isSideways();
+  frame.fillScreen(C_BG);
+  struct tm t;
+  if (nowLocal(t)) {
+    char hm[8];
+    snprintf(hm, sizeof(hm), "%02d:%02d", t.tm_hour, t.tm_min);
+    frame.setFont(&fonts::DejaVu24);
+    frame.setTextColor(C_DIM);
+    frame.setTextDatum(side ? middle_right : middle_center);
+    frame.drawString(hm, side ? W - 20 : W / 2, side ? 34 : 40);
+  }
+  int cx = side ? 120 : W / 2, cy = side ? 160 : 170, r = side ? 70 : 62;
+  frame.fillArc(cx, cy, r, r - 6, 0, 360, notice.col == 0xFFFF && notice.kind == 0 ? 0x5ACB : notice.col);
+  float sc = side ? 3.2f : 2.8f;
+  switch (notice.icon) {
+    case 1: drawFlameGlyph(cx, cy + 2, sc, notice.iconCol); break;
+    case 2: drawSnowGlyph(cx, cy, sc, notice.iconCol); break;
+    case 3: drawFlameGlyph(cx - r / 3, cy + 2, sc * 0.6f, C_HEAT); drawSnowGlyph(cx + r / 3, cy, sc * 0.6f, C_COOL); break;
+    case 4: drawFit("ECO", cx, cy, r * 3 / 2, true, notice.iconCol, &fonts::DejaVu40, &fonts::DejaVu24, nullptr); break;
+    case 5: drawFit("OFF", cx, cy, r * 3 / 2, true, notice.iconCol, &fonts::DejaVu40, &fonts::DejaVu24, nullptr); break;
+    case 6: drawFit(notice.big, cx, cy, r * 3 / 2, true, notice.iconCol, &fonts::DejaVu56, &fonts::DejaVu40, &fonts::DejaVu24); break;
+  }
+  int tx = side ? 230 : W / 2, maxW = side ? W - 242 : W - 24;
+  bool mode = notice.kind == 1;
+  int yLabel = side ? 112 : 272, yT = mode ? (side ? 156 : 314) : (side ? 140 : 290);
+  int y2 = mode ? (side ? 198 : 356) : (side ? 186 : 336), y3 = mode ? (side ? 232 : 390) : (side ? 222 : 370);
+  if (mode) drawFit("MODE", tx, yLabel, maxW, !side, C_DIM, &fonts::DejaVu18, &fonts::DejaVu12, nullptr);
+  drawFit(notice.title, tx, yT, maxW, !side, notice.col, &fonts::DejaVu40, &fonts::DejaVu24, &fonts::DejaVu18);
+  if (notice.l2[0]) drawFit(notice.l2, tx, y2, maxW, !side, C_LABEL, &fonts::DejaVu24, &fonts::DejaVu18, &fonts::DejaVu12);
+  if (notice.l3[0]) drawFit(notice.l3, tx, y3, maxW, !side, C_DIM, &fonts::DejaVu18, &fonts::DejaVu12, nullptr);
+  // countdown bar
+  int bx = side ? 60 : 40, by = side ? 290 : 440, bw = side ? 360 : 240;
+  unsigned long left = noticeUntil > millis() ? noticeUntil - millis() : 0;
+  frame.fillRect(bx, by, bw, 4, C_PANEL);
+  frame.fillRect(bx, by, (int)(bw * left / NOTICE_MS), 4, C_DIM);
+  frame.pushSprite(0, 0);
+}
+
+// wakeForNotice(): Lights the screen (radios untouched) to show the notice for 10 s.
+void wakeForNotice() {
+  bool fresh = !noticeUntil;
+  noticeUntil = millis() + NOTICE_MS;
+  noticeStart = millis();
+  statWakeNest++;
+  if (!fresh) { renderNotice(); return; }              // already showing: new text, timer restarts
+  setCpuFrequencyMhz(240);
+  lcd.wakeup();
+  lcd.setBrightness(0);
+  delay(120);
+  renderNotice();
+  fadeBacklight(0, targetBacklight(), 400);
+}
+
+// noticeDone(): The 10 s are up: dark again, still asleep.
+void noticeDone() {
+  noticeUntil = 0;
+  fadeBacklight(targetBacklight(), 0, 600);
+  lcd.sleep();
+  setCpuFrequencyMhz(80);
 }
 
 // pressWifi(): Wi-Fi page buttons: BACK, ON/OFF, scroll, SCAN.
@@ -5007,8 +5243,9 @@ void handleCommand(String in) {
     unsigned long up = millis(), asleep = statAsleepMs + (sleeping ? millis() - statSleepStart : 0);
     Out.printf("Since power-up: %lu min, asleep %lu min (%d%%)\n", up / 60000, asleep / 60000,
                up ? (int)(asleep * 100 / up) : 0);
-    Out.printf("Wakes: touch %lu, tap/move %lu, alarm %lu, USB %lu\n", (unsigned long)statWakeTouch,
-               (unsigned long)statWakeMotion, (unsigned long)statWakeAlarm, (unsigned long)statWakeUsb);
+    Out.printf("Wakes: touch %lu, tap/move %lu, alarm %lu, USB %lu, Nest notices %lu\n", (unsigned long)statWakeTouch,
+               (unsigned long)statWakeMotion, (unsigned long)statWakeAlarm, (unsigned long)statWakeUsb,
+               (unsigned long)statWakeNest);
     if (batPresent) Out.printf("Battery %d%%, %.2f V, %s\n", batPct, batMv / 1000.0,
                                batCharging ? "charging" : usbIn ? "on USB" : "on battery");
   } else if (lower == "status") {
@@ -5312,8 +5549,9 @@ void loop() {
   if (tnow) lastTouchMs = millis();
   bool redraw = false;
 
-  // ---- 9. sleep on battery: fade out after the chosen idle time; while dark,
-  //         only a touch, the alarm or USB power does anything
+  // ---- 9. sleep: fade out after the chosen idle time (battery) or 10 min (USB);
+  //         while dark, only a touch, motion, the alarm, a power change or (on USB)
+  //         a Nest change does anything
   //         (and that waking touch is "swallowed" so it presses nothing)
   static bool wasOnBattery = false, swallowTouch = false;
   bool onBattery = batPresent && !usbIn;
@@ -5325,6 +5563,28 @@ void loop() {
   if (blPreviewUntil && millis() > blPreviewUntil && !sleeping) {
     blPreviewUntil = 0;
     lcd.setBrightness(backlight);          // back to the level for this power source
+  }
+  // Nest change notices: compare every new reading (awake too, to keep the baseline)
+  static int noticeSeen = -1;
+  if (nestVersion != noticeSeen) {
+    noticeSeen = nestVersion;
+    if (nestChangeCheck() && sleeping && !sleepOnBattery && onBattery == sleepOnBattery) wakeForNotice();
+  }
+  if (sleeping && noticeUntil) {           // notice on screen
+    if (down || alarmRinging || onBattery != sleepOnBattery) {
+      noticeUntil = 0;                     // touch / alarm / unplugged: the normal screen
+      if (alarmRinging) statWakeAlarm++;
+      else if (down) statWakeTouch++;
+      else statWakeUsb++;
+      wakeUp();
+      swallowTouch = tnow;
+    } else if ((long)(millis() - noticeUntil) >= 0) { noticeDone(); return; }
+    else {
+      static unsigned long lastNotice = 0;
+      if (millis() - lastNotice >= 100) { lastNotice = millis(); renderNotice(); }
+      delay(10);
+      return;
+    }
   }
   if (sleeping) {
     // tap / move / shake: sample the accelerometer every 5 ms while dark.
@@ -5343,9 +5603,9 @@ void loop() {
         if (!moved) delay(5);
       }
     } else delay(30);
-    if (down || alarmRinging || !onBattery || moved) {
+    if (down || alarmRinging || onBattery != sleepOnBattery || moved) {
       if (alarmRinging) statWakeAlarm++;
-      else if (!onBattery) statWakeUsb++;
+      else if (onBattery != sleepOnBattery) statWakeUsb++;
       else if (down) statWakeTouch++;
       else { statWakeMotion++; Serial.println("Wake: motion"); }
       wakeUp();
@@ -5368,8 +5628,10 @@ void loop() {
     lcd.setBrightness(backlight);        // back to the normal level
   }
 
-  if (onBattery && SLEEP_OPTS[sleepIdx] > 0 && !alarmRinging &&
-      millis() - lastTouchMs > (unsigned long)SLEEP_OPTS[sleepIdx] * 1000UL) { goSleep(); return; }
+  // sleep: the chosen idle time on battery, 10 min on USB / charger ("Never" = never)
+  unsigned long idleMs = onBattery ? (unsigned long)SLEEP_OPTS[sleepIdx] * 1000UL : USB_SLEEP_MS;
+  if (SLEEP_OPTS[sleepIdx] > 0 && !alarmRinging && !usbDriveOn &&
+      millis() - lastTouchMs > idleMs) { goSleep(); return; }
 
   // ---- 10. hand the touch to whatever is on screen. Pattern on every page:
   //          down -> hitTest() -> pressXxx(); finger held on an arrow ->
