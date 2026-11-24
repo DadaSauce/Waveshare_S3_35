@@ -1,6 +1,7 @@
 /*
   =============================================================================
    Clock + Nest home hub - Waveshare ESP32-S3-Touch-LCD-3.5 (320 x 480)
+   Version: see CLOCKNEST_VERSION below (bump it with every change you upload)
   =============================================================================
   THE FACE (upright)
     top half   the clock, always 24-hour - three faces, chosen on
@@ -109,7 +110,8 @@
     ssid <name> / pass <password>     Wi-Fi (saved)
     wifi on|off, bt on|off, bt        radios; bt = Bluetooth status + PIN
     sync                              NTP time sync now
-    status                            time, Wi-Fi, sync, RTC, battery, Nest
+    status                            version, time, Wi-Fi, sync, RTC, battery, Nest
+    version                           firmware version
     bl <10-100>                       battery brightness % (time is always 24-hour)
     face [jump|analog|digital]        clock face (no word = next face)
     alarm HH:MM | on | off | test     alarm;  snd = alarm sound status
@@ -180,6 +182,8 @@
     ORIENTATION, COMMANDS, SETUP / LOOP.
   =============================================================================
 */
+
+#define CLOCKNEST_VERSION "1.1.0"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -5248,7 +5252,10 @@ void handleCommand(String in) {
                (unsigned long)statWakeNest);
     if (batPresent) Out.printf("Battery %d%%, %.2f V, %s\n", batPct, batMv / 1000.0,
                                batCharging ? "charging" : usbIn ? "on USB" : "on battery");
+  } else if (lower == "version") {
+    Out.printf("ClockNest %s\n", CLOCKNEST_VERSION);
   } else if (lower == "status") {
+    Out.printf("ClockNest %s\n", CLOCKNEST_VERSION);
     struct tm t;
     if (nowLocal(t)) { char b[40]; strftime(b, sizeof(b), "%a %Y-%m-%d %H:%M:%S %Z", &t); Out.println(String("Time: ") + b); }
     else Out.println("Time: not set yet");
@@ -5364,6 +5371,7 @@ void setup() {
 #endif
   unsigned long t0 = millis();
   while (!Serial && millis() - t0 < 1500);
+  Serial.printf("\nClockNest %s\n", CLOCKNEST_VERSION);
 
   nestLock = xSemaphoreCreateMutex();
   prefs.begin("clocknest", false);
