@@ -115,6 +115,7 @@
     mic | mic rec | mic play          mic test: 5 s level meter / record 4 s to
                                       /mic_test.wav + play back / play again
     mic gain [0-10]                   mic gain, 0-30 dB in 3 dB steps (default 10)
+    mic boost [0-7]                   extra digital mic gain, 0-42 dB in 6 dB steps (default 5)
     bl <10-100>                       battery brightness % (time is always 24-hour)
     face [jump|analog|digital]        clock face (no word = next face)
     alarm HH:MM | on | off | test     alarm;  snd = alarm sound status
@@ -186,7 +187,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.2.0"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.2.1"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -470,6 +471,7 @@ long lastAlarmKey = -1;
 // hourly chime (Settings > Sound) - see the CHIME section
 bool chimeOn = true;                     // "chOn"
 int  micGain = 10;                       // "micGain": mic analogue gain 0-10 = 0-30 dB (3 dB steps)
+int  micBoost = 5;                       // "micBoost": extra digital gain 0-7 = 0-42 dB (6 dB steps)
 int  chimeVol = 50;                      // "chVol", %, 5% steps (the alarm has its own)
 String chimeFile;                        // "chSnd": a file on the SD card ("" = built-in bell)
 bool quietOn = true;                     // "chQt"
@@ -672,9 +674,8 @@ bool codecInit(int volume) {
   i2cWrite(CODEC_ADDR, 0x1C, 0x6A);
   i2cWrite(CODEC_ADDR, 0x37, 0x08);
   i2cWrite(CODEC_ADDR, 0x32, volume * 256 / 100 - 1);       // DAC volume
-  // microphone side (ADC): mic on MIC1P/N, analogue gain set by micSetGain(),
-  // no extra digital gain, ADC volume 0 dB
-  i2cWrite(CODEC_ADDR, 0x16, 0x00);
+  // microphone side (ADC): mic on MIC1P/N, analogue + digital gain set by
+  // micSetGain(), ADC volume 0 dB
   i2cWrite(CODEC_ADDR, 0x17, 0xBF);
   return true;
 }
@@ -5146,6 +5147,8 @@ String masked(const String& s) {         // show only the start of a secret
 //   mic rec        record 4 s, save /mic_test.wav on the SD card, play it back
 //   mic play       play the last recording again
 //   mic gain 0-10  analogue gain, 0-30 dB in 3 dB steps (saved; default 10)
+//   mic boost 0-7  digital gain after it, 0-42 dB in 6 dB steps (saved; default 5)
+//   (the codec puts the mic on both slots: left = right)
 // ============================================================================
 volatile int micMode = 0;                // 0 idle, 1 meter, 2 recording
 volatile unsigned long micUntil = 0;
@@ -5153,8 +5156,12 @@ volatile float micDbL = -99, micDbR = -99, micPkL = -99, micPkR = -99;
 volatile int micSeq = 0;                 // bumps with each new meter reading
 bool micAmp = false;                     // amp switched on for playback
 
-// micSetGain(): Analogue mic gain (ES8311 reg 0x14: MIC1P/N in, PGA 0-10 = 0-30 dB).
-void micSetGain(int g) { i2cWrite(CODEC_ADDR, 0x14, 0x10 | (uint8_t)constrain(g, 0, 10)); }
+// micSetGain(): Analogue mic gain (ES8311 reg 0x14: MIC1P/N in, PGA 0-10 = 0-30 dB)
+//   and the digital boost after the ADC (reg 0x16: 0-7 = 0-42 dB).
+void micSetGain(int g) {
+  i2cWrite(CODEC_ADDR, 0x14, 0x10 | (uint8_t)constrain(g, 0, 10));
+  i2cWrite(CODEC_ADDR, 0x16, (uint8_t)constrain(micBoost, 0, 7));
+}
 
 float toDb(float v) { return v < 1 ? -96.0f : 20.0f * log10f(v / 32768.0f); }
 
@@ -5416,7 +5423,11 @@ void handleCommand(String in) {
   } else if (lower.startsWith("mic gain")) {
     String v = in.substring(8); v.trim();
     if (v.length()) { micGain = constrain(v.toInt(), 0, 10); prefs.putInt("micGain", micGain); micSetGain(micGain); }
-    Out.printf("Mic gain %d (%d dB)\n", micGain, micGain * 3);
+    Out.printf("Mic gain %d (%d dB), boost %d (%d dB)\n", micGain, micGain * 3, micBoost, micBoost * 6);
+  } else if (lower.startsWith("mic boost")) {
+    String v = in.substring(9); v.trim();
+    if (v.length()) { micBoost = constrain(v.toInt(), 0, 7); prefs.putInt("micBoost", micBoost); micSetGain(micGain); }
+    Out.printf("Mic gain %d (%d dB), boost %d (%d dB)\n", micGain, micGain * 3, micBoost, micBoost * 6);
   } else if (lower == "version") {
     Out.printf("ClockNest %s\n", CLOCKNEST_VERSION);
   } else if (lower == "status") {
@@ -5560,6 +5571,7 @@ void setup() {
   chimeOn     = prefs.getBool("chOn", true);
   chimeVol    = constrain(prefs.getInt("chVol", 50), 0, 100);
   micGain     = constrain(prefs.getInt("micGain", 10), 0, 10);
+  micBoost    = constrain(prefs.getInt("micBoost", 5), 0, 7);
   chimeFile   = prefs.getString("chSnd", "");
   quietOn     = prefs.getBool("chQt", true);
   quietFrom   = constrain(prefs.getInt("chQF", 22), 0, 23);
