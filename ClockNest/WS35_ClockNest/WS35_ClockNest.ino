@@ -55,9 +55,9 @@
     SD Card    info, browse, format (FAT32), USB DRIVE (card appears on the
                computer as a disk)
     Sound      VOLUME: voice, chime (5% steps, - / + / TEST; each plays a
-               preview at the new level: the time spoken, the chime). HOURLY CHIME ON/OFF, its sound (tap: a file on the SD
-               card, or the built-in two-note bell); QUIET HOURS ON/OFF,
-               FROM / TO hour with - / + (no chime from FROM:00 until TO:00)
+               preview at the new level: the time spoken, the chime).
+               HOURLY CHIME ON/OFF (the built-in two-note bell); QUIET HOURS
+               ON/OFF, FROM / TO hour with - / + (no chime FROM:00 to TO:00)
     Radio      placeholder (coming later)
 
   CHIME: on the hour (hh:00) unless it is in the quiet hours or the alarm
@@ -186,7 +186,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.6.1"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.6.2"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -432,7 +432,6 @@ bool voiceOn = true;                     // "voice": listen for "Hi ESP" while a
 int  voiceVol = 85;                      // "voiceVol": spoken answers' volume, % (own, not the chime's)
 int  micBoost = 5;                       // "micBoost": extra digital gain 0-7 = 0-42 dB (6 dB steps)
 int  chimeVol = 50;                      // "chVol", %, 5% steps (the alarm has its own)
-String chimeFile;                        // "chSnd": a file on the SD card ("" = built-in bell)
 bool quietOn = true;                     // "chQt"
 int  quietFrom = 22, quietTo = 7;        // "chQF" / "chQT": no chime from 22:00 until 07:00
 long lastChimeKey = -1;                  // day * 24 + hour of the last chime (never twice an hour)
@@ -447,7 +446,7 @@ enum { B_NONE = 0, B_DONE, B_TH_UP, B_TH_DN, B_TM_UP, B_TM_DN, B_SET,
        B_TILE_WIFI, B_TILE_BT, B_TOGGLE, B_W_UP, B_W_DN, B_W_SCAN, B_KB_SHOW,
        B_BT_NEWPIN, B_BT_FORGET, B_BT_DISC,
        B_TILE_DISP, B_D_BLDN, B_D_BLUP, B_D_SLPDN, B_D_SLPUP, B_D_KWIFI, B_D_KBT, B_D_KMOT,
-       B_TILE_SOUND, B_TILE_RADIO, B_C_ON, B_C_VDN, B_C_VUP, B_C_TEST, B_C_SND,
+       B_TILE_SOUND, B_TILE_RADIO, B_C_ON, B_C_VDN, B_C_VUP, B_C_TEST,
        B_Q_ON, B_QF_UP, B_QF_DN, B_QT_UP, B_QT_DN,
        B_V_VDN, B_V_VUP, B_V_TEST };
 // settings grid: 2 columns x 4 rows of tiles; add new pages here
@@ -674,7 +673,6 @@ void playMs(const int16_t* buf, int ms) {
 const int BELL_LEN = SAMPLE_RATE * 26 / 10;
 int16_t* bellPcm = nullptr;
 volatile bool chimeBell = false;         // the beep task is playing the bell (set by startChime)
-volatile bool chimeMusic = false;        // the audio library is playing chimeFile
 // microphone test (commands "mic ..."): a recording in PSRAM, played back by the beep task
 int16_t* micRec = nullptr;               // stereo 48 kHz, MIC_REC_S seconds
 const int MIC_REC_S = 4;
@@ -2828,7 +2826,7 @@ void pressKey(int i) {
 const char* SD_BASE = "/sdcard";
 void openSdPage();
 void openClockPage();
-extern bool sdPick, sdPickChime;
+extern bool sdPick;
 void openSoundPage();
 bool isAudioName(const String& n);
 const int SD_CLK = 11, SD_CMD = 10, SD_D0 = 9;
@@ -3012,7 +3010,7 @@ void renderSd() {
   frame.setFont(&fonts::DejaVu18);
   frame.setTextColor(TFT_WHITE);
   frame.setTextDatum(middle_center);
-  frame.drawString(sdPick ? (sdPickChime ? "Chime sound" : "Alarm sound") : "SD Card", 160, 30);
+  frame.drawString(sdPick ? "Alarm sound" : "SD Card", 160, 30);
   if (!sdPick) drawSdButton(SDBTNS, NSDB, B_SD_USB, "USB", 0x3A6B, TFT_WHITE, sdState != 2);
 
   // card info
@@ -3082,7 +3080,7 @@ void renderSd() {
     }
     const SdEntry& e = sdEntries[idx - (up ? 1 : 0)];
     bool playable = !e.dir && isAudioName(e.name);
-    bool chosen = playable && (sdPickChime ? chimeFile : alarmFile) == (sdPath == "/" ? String("") : sdPath) + "/" + e.name;
+    bool chosen = playable && alarmFile == (sdPath == "/" ? String("") : sdPath) + "/" + e.name;
     if (e.dir) drawFolderIcon(16, cy - 8, C_HOUR);
     else       drawFileIcon(19, cy - 10, sdPick && playable ? C_DATE : C_DIM);
     String size = e.dir ? String(">") : fmtBytes(e.size);
@@ -3109,8 +3107,8 @@ void renderSd() {
   drawSdButton(SDBTNS, NSDB, B_SD_DN, nullptr, C_PANEL, C_LABEL, canDn);
   drawSdButton(SDBTNS, NSDB, B_SD_REFRESH, "REFRESH", C_PANEL, TFT_WHITE, true);
   if (sdPick) {                          // back to the built-in sound: BEEP (alarm) / BELL (chime)
-    bool own = (sdPickChime ? chimeFile : alarmFile).length() > 0;
-    drawSdButton(SDBTNS, NSDB, B_SD_FORMAT, sdPickChime ? "BELL" : "BEEP", own ? C_PANEL : C_OK,
+    bool own = alarmFile.length() > 0;
+    drawSdButton(SDBTNS, NSDB, B_SD_FORMAT, "BEEP", own ? C_PANEL : C_OK,
                  own ? TFT_WHITE : TFT_BLACK, true);
   }
   else drawSdButton(SDBTNS, NSDB, B_SD_FORMAT, "FORMAT", 0x7800, TFT_WHITE, sdState == 1 || sdState == 3);
@@ -3216,15 +3214,9 @@ void sdTapRow(int ty) {
     String f = (sdPath == "/" ? String("") : sdPath) + "/" + e.name;
     sdUnmount();
     sdPick = false;
-    if (sdPickChime) {
-      chimeFile = f; prefs.putString("chSnd", chimeFile);
-      openSoundPage();
-      savedMsg = "Chime sound set";
-    } else {
-      alarmFile = f; prefs.putString("alSnd", alarmFile);
-      openClockPage();
-      savedMsg = "Alarm sound set";
-    }
+    alarmFile = f; prefs.putString("alSnd", alarmFile);
+    openClockPage();
+    savedMsg = "Alarm sound set";
     savedMsgColor = C_OK; savedMsgUntil = millis() + 1500;
   } else {
     sdSel = (sdSel == idx) ? -1 : idx;   // highlight a file
@@ -3347,7 +3339,7 @@ volatile uint32_t musicChunks = 0, musicBytes = 0;
 //   continueI2S = true lets the library finish its own bookkeeping on its
 //   pin-less I2S1 channel, which also paces the decoder.
 void audio_process_i2s(int16_t* outBuff, uint16_t validSamples, bool* continueI2S) {
-  if ((alarmMusic || chimeMusic) && audioOk && validSamples) {
+  if (alarmMusic && audioOk && validSamples) {
     musicBytes += i2s.write((const uint8_t*)outBuff, (size_t)validSamples * 4);
     musicChunks++;
   }
@@ -3405,55 +3397,10 @@ void stopAlarmMusic() {
   musicMountedSd = false;
 }
 
-// startChimeMusic(): Plays chimeFile once for the hourly chime (same player as
-//   the alarm music). false = no card / file / decoder: the caller rings the bell.
-unsigned long chimeMusicStart = 0;
-bool startChimeMusic() {
-  if (chimeFile.length() == 0 || !audioOk || usbDriveOn || alarmMusic) return false;
-  if (!sdMounted) {
-    if (sdMount(false) != ESP_OK) { Serial.println("Chime sound: no card - bell"); return false; }
-    musicMountedSd = true;
-  }
-  struct stat st;
-  if (stat(sdFull(chimeFile).c_str(), &st) != 0) {
-    Serial.println("Chime sound: " + chimeFile + " not found - bell");
-    if (musicMountedSd) { sdUnmount(); musicMountedSd = false; }
-    return false;
-  }
-  if (!player) {
-    player = new Audio(I2S_NUM_1);
-    player->setPinout(255, 255, 255, -1);
-    player->setVolume(21);
-  }
-  chimeMusic = true;
-  chimeMusicStart = millis();
-  if (!player->connecttoFS(cardFs, chimeFile.c_str())) {
-    chimeMusic = false;
-    Serial.println("Chime sound: can't play " + chimeFile + " - bell");
-    if (musicMountedSd) { sdUnmount(); musicMountedSd = false; }
-    return false;
-  }
-  return true;
-}
-
-// stopChimeMusic(): Stops a chime file (finished, or the alarm takes over).
-void stopChimeMusic() {
-  if (!chimeMusic) return;
-  chimeMusic = false;
-  if (player) player->stopSong();
-  if (musicMountedSd && screen != SCREEN_SD) sdUnmount();
-  musicMountedSd = false;
-}
-
 // musicService(): Called every loop(): feeds the decoder from the file (the library needs
 //   loop() calls for that) and restarts the file when it ends, so the alarm
-//   keeps playing until it is stopped. A chime file plays once.
+//   keeps playing until it is stopped.
 void musicService() {                    // loop(): feed the decoder, repeat the file
-  if (chimeMusic && player) {
-    player->loop();
-    if (!player->isRunning() && millis() - chimeMusicStart > 300) stopChimeMusic();   // played to the end
-    return;
-  }
   if (!alarmMusic || !player) return;
   player->loop();                        // reads the file into the decoder's buffer
   if (alarmRinging && !player->isRunning())
@@ -3474,14 +3421,13 @@ void ringClockAlarm(bool test) {
 }
 
 // SD page in "pick a sound" mode: for the alarm (Clock page) or the chime (Sound page)
-bool sdPick = false, sdPickChime = false;
+bool sdPick = false;
 void openClockPage();
 
-// openSoundPicker(): Opens the SD page in 'Alarm sound' / 'Chime sound' picker mode.
-void openSoundPicker(bool forChime) {
+// openSoundPicker(): Opens the SD page in 'Alarm sound' picker mode.
+void openSoundPicker() {
   openSdPage();
   sdPick = true;
-  sdPickChime = forChime;
   renderSd();
 }
 
@@ -4065,11 +4011,11 @@ void applyBacklight(bool fade) {
 // ============================================================================
 // SOUND PAGE + HOURLY CHIME
 // ----------------------------------------------------------------------------
-// Settings > Sound: the hourly chime (on/off, its own volume, TEST, the sound)
-// and the quiet hours. The chime rings on the hour (hh:00) unless it's in the
-// quiet hours or the alarm rings that same minute. Sound: chimeFile on the SD
-// card if one is chosen (played once by the audio library), otherwise the
-// built-in two-note bell (played by the beep task). The codec volume is set to
+// Settings > Sound: the volumes (voice, chime), the hourly chime on/off and
+// the quiet hours. The chime rings on the hour (hh:00) unless it's in the
+// quiet hours or the alarm rings that same minute. Sound: the built-in
+// two-note bell (played by the beep task; the SD-file option was removed in
+// 1.6.2). The codec volume is set to
 // the chime's level while it plays, then back to the alarm's.
 // ============================================================================
 bool chimeActive = false;                // a chime (or TEST / volume preview) is playing
@@ -4099,7 +4045,7 @@ void startChime() {
   ampOn(true);
   chimeActive = true;
   chimeStartMs = millis();
-  if (!startChimeMusic()) chimeBell = true;   // the beep task plays the bell
+  chimeBell = true;                      // the beep task plays the bell
 }
 
 // endChime(): Stops the chime (finished, TEST pressed again, or the alarm is
@@ -4107,7 +4053,6 @@ void startChime() {
 void endChime() {
   if (!chimeActive) return;
   chimeBell = false;                     // the beep task stops within 10 ms
-  stopChimeMusic();
   chimeActive = false;
   delay(30);                             // let the last buffer play out
   if (!alarmRinging && !previewAmpUntil) ampOn(false);
@@ -4129,7 +4074,7 @@ void chimeService() {
       }
     }
   }
-  if (chimeActive && ((!chimeBell && !chimeMusic) || millis() - chimeStartMs > 20000)) endChime();
+  if (chimeActive && (!chimeBell || millis() - chimeStartMs > 20000)) endChime();
   if (voiceVolChangedAt && millis() - voiceVolChangedAt > 500 && !alarmRinging) {
     voiceVolChangedAt = 0;
     speakTime();
@@ -4146,10 +4091,9 @@ const Btn SNDBTNS[] = {                 // Sound page: VOLUME panel (voice, chim
   { B_V_VDN, 96, 70, 48, 44 },  { B_V_VUP, 196, 70, 48, 44 },  { B_V_TEST, 250, 70, 54, 44 },
   { B_C_VDN, 96, 126, 48, 44 }, { B_C_VUP, 196, 126, 48, 44 }, { B_C_TEST, 250, 126, 54, 44 },
   { B_C_ON, 222, 198, 76, 40 },
-  { B_C_SND, 10, 248, 300, 30 },         // the SOUND row (tap: pick a file)
-  { B_Q_ON, 222, 296, 76, 40 },
-  { B_QF_DN, 18, 370, 40, 40 },  { B_QF_UP, 114, 370, 40, 40 },
-  { B_QT_DN, 166, 370, 40, 40 }, { B_QT_UP, 262, 370, 40, 40 },
+  { B_Q_ON, 222, 260, 76, 40 },
+  { B_QF_DN, 18, 340, 40, 40 },  { B_QF_UP, 114, 340, 40, 40 },
+  { B_QT_DN, 166, 340, 40, 40 }, { B_QT_UP, 262, 340, 40, 40 },
 };
 const int NSNDB = sizeof(SNDBTNS) / sizeof(SNDBTNS[0]);
 
@@ -4197,26 +4141,18 @@ void renderSoundPage() {
   const uint16_t GREY = 0x4208;
   bool act = chimeOn;
   uint16_t lab = act ? C_LABEL : GREY;
-  frame.drawRoundRect(10, 190, 300, 280, 12, C_WINRIM);
+  frame.drawRoundRect(10, 190, 300, 250, 12, C_WINRIM);
   frame.setFont(&fonts::DejaVu18);
   frame.setTextColor(C_LABEL);
   frame.setTextDatum(middle_left);
   frame.drawString("HOURLY CHIME", 22, 218);
   drawSndToggle(B_C_ON, chimeOn);
-  frame.setFont(&fonts::DejaVu12);
-  frame.setTextDatum(middle_left);
-  frame.setTextColor(C_LABEL);
-  frame.drawString("SOUND", 22, 263);
-  String nm = chimeFile.length() ? chimeFile.substring(chimeFile.lastIndexOf('/') + 1) : String("bell (built-in)");
-  frame.setTextDatum(middle_right);
-  frame.setTextColor(pressedBtn == B_C_SND ? C_HOUR : C_DATE);
-  frame.drawString(fitText(nm, 200, false) + "  >", 298, 263);
-  frame.drawFastHLine(22, 286, 276, 0x31A6);
+  frame.drawFastHLine(22, 248, 276, 0x31A6);
 
   frame.setFont(&fonts::DejaVu18);
   frame.setTextColor(lab);
   frame.setTextDatum(middle_left);
-  frame.drawString("QUIET HOURS", 22, 316);
+  frame.drawString("QUIET HOURS", 22, 280);
   {
     const Btn* q = findBtn(SNDBTNS, NSNDB, B_Q_ON);
     if (act) drawSndToggle(B_Q_ON, quietOn);
@@ -4225,8 +4161,8 @@ void renderSoundPage() {
   frame.setFont(&fonts::DejaVu12);
   frame.setTextColor(lab);
   frame.setTextDatum(middle_center);
-  frame.drawString("FROM", 86, 356);
-  frame.drawString("TO", 234, 356);
+  frame.drawString("FROM", 86, 324);
+  frame.drawString("TO", 234, 324);
   const int qb[4] = { B_QF_DN, B_QF_UP, B_QT_DN, B_QT_UP };
   for (int i = 0; i < 4; i++) {
     const Btn* b = findBtn(SNDBTNS, NSNDB, qb[i]);
@@ -4237,15 +4173,15 @@ void renderSoundPage() {
   frame.setFont(&fonts::DejaVu40);
   frame.setTextColor(qc);
   frame.setTextDatum(middle_center);
-  snprintf(hb, sizeof(hb), "%02d", quietFrom); frame.drawString(hb, 86, 391);
-  snprintf(hb, sizeof(hb), "%02d", quietTo);   frame.drawString(hb, 234, 391);
+  snprintf(hb, sizeof(hb), "%02d", quietFrom); frame.drawString(hb, 86, 361);
+  snprintf(hb, sizeof(hb), "%02d", quietTo);   frame.drawString(hb, 234, 361);
   frame.setFont(&fonts::DejaVu18);
   frame.setTextColor(lab);
-  frame.drawString("->", 160, 391);
+  frame.drawString("->", 160, 361);
   frame.setFont(&fonts::DejaVu12);
   if (millis() < savedMsgUntil) {
     frame.setTextColor(savedMsgColor);
-    frame.drawString(savedMsg, 160, 440);
+    frame.drawString(savedMsg, 160, 412);
   } else {
     char q[40];
     if (!act) strcpy(q, "chime is off");
@@ -4253,7 +4189,7 @@ void renderSoundPage() {
     else if (quietFrom == quietTo) strcpy(q, "FROM = TO: no quiet hours");
     else snprintf(q, sizeof(q), "no chime %02d:00 - %02d:59", quietFrom, (quietTo + 23) % 24);
     frame.setTextColor(act ? C_DIM : GREY);
-    frame.drawString(q, 160, 440);
+    frame.drawString(q, 160, 412);
   }
   if (alarmRinging) drawRinging();
   frame.pushSprite(0, 0);
@@ -4284,7 +4220,6 @@ void pressSound(int id) {
     case B_V_VDN: voiceVol = max(10, (voiceVol + 4) / 5 * 5 - 5); voiceVolChangedAt = millis(); break;
     case B_V_VUP: voiceVol = min(100, voiceVol / 5 * 5 + 5); voiceVolChangedAt = millis(); break;
     case B_V_TEST: if (speakPlaying) speakPlaying = false; else speakTime(); break;
-    case B_C_SND: saveSound(); endChime(); pressedBtn = B_NONE; openSoundPicker(true); return;
     case B_Q_ON: quietOn = !quietOn; prefs.putBool("chQt", quietOn); break;
     case B_QF_UP: quietFrom = (quietFrom + 1) % 24; break;
     case B_QF_DN: quietFrom = (quietFrom + 23) % 24; break;
@@ -4633,7 +4568,7 @@ void pressSd(int id) {
   switch (id) {
     case B_BACK:
       sdUnmount(); pressedBtn = B_NONE;
-      if (sdPick) { sdPick = false; if (sdPickChime) openSoundPage(); else openClockPage(); } else openSettings();
+      if (sdPick) { sdPick = false; openClockPage(); } else openSettings();
       return;
     case B_SD_USB: if (sdPick || sdState == 2) break; pressedBtn = B_NONE; openUsbPage(); return;
     case B_SD_UP: sdScroll = max(0, sdScroll - SD_ROWS); break;
@@ -4642,11 +4577,7 @@ void pressSd(int id) {
     case B_SD_FORMAT:
       if (sdPick) {                      // "BEEP" / "BELL": back to the built-in sound
         sdUnmount(); sdPick = false; pressedBtn = B_NONE;
-        if (sdPickChime) {
-          chimeFile = ""; prefs.putString("chSnd", "");
-          openSoundPage();
-          savedMsg = "Chime sound: bell";
-        } else {
+        {
           alarmFile = ""; prefs.putString("alSnd", "");
           openClockPage();
           savedMsg = "Alarm sound: beep";
@@ -4729,7 +4660,7 @@ void pressSettings(int id) {
       prefs.putInt("alVol", alarmVol);
       volChangedAt = millis();           // three beeps once you stop tapping
       break;
-    case B_SOUND: pressedBtn = B_NONE; openSoundPicker(false); return;
+    case B_SOUND: pressedBtn = B_NONE; openSoundPicker(); return;
     case B_BACK: saveAlarm(); pressedBtn = B_NONE; openSettings(); return;
   }
   renderSettings();
@@ -5734,7 +5665,7 @@ void handleCommand(String in) {
     }
     else if (a.length()) { Out.println("chime on|off|test | chime vol <0-100> | chime quiet on|off|HH-HH"); return; }
     Out.printf("Chime %s, volume %d%%, sound %s, quiet hours %s %02d-%02d%s\n", chimeOn ? "ON" : "OFF", chimeVol,
-               chimeFile.length() ? chimeFile.c_str() : "bell", quietOn ? "ON" : "OFF", quietFrom, quietTo,
+               "bell", quietOn ? "ON" : "OFF", quietFrom, quietTo,
                inQuietHours() ? " (quiet now)" : "");
     if (screen == SCREEN_SOUND) renderSoundPage();
     updateClock(true);
@@ -5821,7 +5752,6 @@ void setup() {
   micBoost    = constrain(prefs.getInt("micBoost", 5), 0, 7);
   voiceOn     = prefs.getBool("voice", true);
   voiceVol    = constrain(prefs.getInt("voiceVol", 85), 10, 100);
-  chimeFile   = prefs.getString("chSnd", "");
   quietOn     = prefs.getBool("chQt", true);
   quietFrom   = constrain(prefs.getInt("chQF", 22), 0, 23);
   quietTo     = constrain(prefs.getInt("chQT", 7), 0, 23);
