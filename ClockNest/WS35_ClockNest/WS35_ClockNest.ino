@@ -118,6 +118,7 @@
     mic | mic rec | mic play          mic test: 5 s level meter / record 4 s to
                                       /mic_test.wav + play back / play again
     voice [on|off]                    "Hi ESP" wake word + questions (status / on / off)
+    voice start                       start listening now (after the crash guard held it off)
     mic gain [0-10]                   mic gain, 0-30 dB in 3 dB steps (default 10)
     mic boost [0-7]                   extra digital mic gain, 0-42 dB in 6 dB steps (default 5)
     bl <10-100>                       battery brightness % (time is always 24-hour)
@@ -191,7 +192,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.3.1"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.3.2"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -214,6 +215,8 @@
 #include <NimBLEDevice.h>
 #include "Audio.h"                       // ESP32-audioI2S: MP3/AAC/FLAC/WAV decoder
 #include "ESP_SR.h"                      // Espressif speech recognition: "Hi ESP" + commands
+#include "mbedtls/platform.h"            // to put HTTPS (TLS) memory in PSRAM
+#include "esp_core_dump.h"               // read the last crash back at start-up
 #include "vfs_api.h"
 #if ARDUINO_USB_MODE == 0                // USB-OTG (TinyUSB): USB drive mode available
 #include "USB.h"
@@ -5316,6 +5319,7 @@ static const sr_cmd_t VOICE_CMDS[] = {
 };
 const int N_VOICE_CMDS = sizeof(VOICE_CMDS) / sizeof(VOICE_CMDS[0]);
 bool srRunning = false, srPaused = false;
+RTC_NOINIT_ATTR uint32_t crashMagic, crashRun;   // crashes in a row (kept through a reset)
 volatile int voiceEvent = -1;            // set by the SR task: 0 wake, 1 command, 2 timeout
 volatile int voiceCmd = -1, voicePhrase = -1;
 uint32_t voiceWakes = 0, voiceCmds = 0, voiceTimeouts = 0;
@@ -5379,7 +5383,9 @@ void voiceResume() { if (srRunning && srPaused) { sr_resume(); srPaused = false;
 // voiceService(): Called every loop(): beep on "Hi ESP", print the question heard.
 void voiceService() {
   static bool started = false;
-  if (!started && millis() > 10000 && !sleeping) { started = true; voiceStart(); }
+  if (!started && millis() > 10000 && !sleeping) { started = true; if (crashRun < 3) voiceStart(); }
+  static bool stable = false;            // up 60 s: not a crash loop any more
+  if (!stable && millis() > 60000) { stable = true; crashRun = 0; }
   int ev = voiceEvent;
   if (ev >= 0) {
     voiceEvent = -1;
@@ -5407,6 +5413,12 @@ void voiceService() {
     if (!alarmRinging && !chimeActive && !micAmp) ampOn(false);
     setAlarmVolume(alarmVol);
   }
+}
+
+// tlsCalloc(): Memory for HTTPS (mbedTLS): PSRAM first, internal RAM only if that fails.
+void* tlsCalloc(size_t n, size_t sz) {
+  void* p = heap_caps_calloc(n, sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return p ? p : heap_caps_calloc(n, sz, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 }
 
 // handleCommand(): Runs one text command from the Serial Monitor or a paired phone. Replies go
@@ -5568,6 +5580,8 @@ void handleCommand(String in) {
     prefs.putBool("voice", voiceOn);
     if (voiceOn) { voiceStart(); voiceResume(); } else voicePause();
     Out.printf("Voice %s\n", voiceOn ? "ON" : "OFF");
+  } else if (lower == "voice start") {
+    crashRun = 0; voiceStart();
   } else if (lower == "voice") {
     Out.printf("Voice %s, %s. Heard: Hi ESP %lu, questions %lu, timeouts %lu\n", voiceOn ? "ON" : "OFF",
                !srRunning ? "not running" : srPaused ? "paused" : "listening",
@@ -5576,6 +5590,9 @@ void handleCommand(String in) {
     Out.printf("ClockNest %s\n", CLOCKNEST_VERSION);
   } else if (lower == "status") {
     Out.printf("ClockNest %s\n", CLOCKNEST_VERSION);
+    Out.printf("Memory: internal free %u (biggest block %u, lowest ever %u), PSRAM free %u\n",
+               (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+               (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     struct tm t;
     if (nowLocal(t)) { char b[40]; strftime(b, sizeof(b), "%a %Y-%m-%d %H:%M:%S %Z", &t); Out.println(String("Time: ") + b); }
     else Out.println("Time: not set yet");
@@ -5698,7 +5715,28 @@ void setup() {
                                 "brownout (power dip)", "SDIO", "USB", "JTAG", "eFuse", "power glitch", "CPU lock-up" };
     int r = (int)esp_reset_reason();
     Serial.printf("Last reset: %s\n", (r >= 0 && r < 16) ? RR[r] : "?");
+    // crash loop guard: after 3 crashes in a row, voice is not started automatically
+    if (crashMagic != 0xC10C4E57) { crashMagic = 0xC10C4E57; crashRun = 0; }
+    bool crashed = (r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT);
+    crashRun = crashed ? crashRun + 1 : 0;
+    if (crashRun >= 3) Serial.println("Voice: held off after 3 crashes in a row (type 'voice start' to try)");
   }
+  // the last crash, if one was saved (core dump partition): reason, task, backtrace
+  if (esp_core_dump_image_check() == ESP_OK) {
+    char why[160] = "";
+    if (esp_core_dump_get_panic_reason(why, sizeof(why)) == ESP_OK) Serial.printf("Crash: %s\n", why);
+    esp_core_dump_summary_t* cs = (esp_core_dump_summary_t*)malloc(sizeof(esp_core_dump_summary_t));
+    if (cs && esp_core_dump_get_summary(cs) == ESP_OK) {
+      Serial.printf("Crash task: %s, PC 0x%08lx, backtrace:", cs->exc_task, (unsigned long)cs->exc_pc);
+      for (uint32_t i = 0; i < cs->exc_bt_info.depth && i < 16; i++) Serial.printf(" 0x%08lx", (unsigned long)cs->exc_bt_info.bt[i]);
+      Serial.println();
+    }
+    free(cs);
+    esp_core_dump_image_erase();         // report each crash once
+  }
+  // HTTPS (Nest, weather) memory goes to PSRAM: TLS needs ~40 KB per connection,
+  // and the fast internal RAM is needed by the voice recognition
+  mbedtls_platform_set_calloc_free(tlsCalloc, free);
 
   nestLock = xSemaphoreCreateMutex();
   prefs.begin("clocknest", false);
