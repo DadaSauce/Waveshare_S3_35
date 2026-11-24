@@ -42,7 +42,8 @@
   clock. Swipe up (or DONE) to close; < BACK on a page returns to the grid.
   After 20 s without a touch, settings slide away back to the clock.
     Clock      time + SET, Wi-Fi SYNC;
-               alarm time, ON/OFF (its volume: Sound page), alarm sound (tap its name:
+               alarm time, ON/OFF, VOLUME (three beeps at the new level),
+               alarm sound (tap its name:
                an MP3 / AAC / FLAC / WAV / OGG on the SD card, or the beep)
     Display    brightness on battery (10% steps; always full on USB), sleep
                time on battery, keep Wi-Fi / Bluetooth on while asleep,
@@ -53,9 +54,8 @@
                send the same commands as the Serial Monitor
     SD Card    info, browse, format (FAT32), USB DRIVE (card appears on the
                computer as a disk)
-    Sound      VOLUME: voice, chime, alarm (5% steps, - / + / TEST; each plays
-               a preview at the new level: the time spoken, the chime, three
-               beeps). HOURLY CHIME ON/OFF, its sound (tap: a file on the SD
+    Sound      VOLUME: voice, chime (5% steps, - / + / TEST; each plays a
+               preview at the new level: the time spoken, the chime). HOURLY CHIME ON/OFF, its sound (tap: a file on the SD
                card, or the built-in two-note bell); QUIET HOURS ON/OFF,
                FROM / TO hour with - / + (no chime from FROM:00 until TO:00)
     Radio      placeholder (coming later)
@@ -186,7 +186,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.6.0"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.6.1"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -449,7 +449,7 @@ enum { B_NONE = 0, B_DONE, B_TH_UP, B_TH_DN, B_TM_UP, B_TM_DN, B_SET,
        B_TILE_DISP, B_D_BLDN, B_D_BLUP, B_D_SLPDN, B_D_SLPUP, B_D_KWIFI, B_D_KBT, B_D_KMOT,
        B_TILE_SOUND, B_TILE_RADIO, B_C_ON, B_C_VDN, B_C_VUP, B_C_TEST, B_C_SND,
        B_Q_ON, B_QF_UP, B_QF_DN, B_QT_UP, B_QT_DN,
-       B_V_VDN, B_V_VUP, B_V_TEST, B_A_VDN, B_A_VUP, B_A_TEST };
+       B_V_VDN, B_V_VUP, B_V_TEST };
 // settings grid: 2 columns x 4 rows of tiles; add new pages here
 const int TILE_W = 140, TILE_H = 90;
 const int TILE_X[2] = { 15, 165 };
@@ -470,6 +470,7 @@ const Btn SBTNS[] = {                   // Clock page (portrait)
   { B_AH_UP, 45, 292, 70, 40 }, { B_AH_DN, 45, 400, 70, 40 },
   { B_AM_UP, 135, 292, 70, 40 }, { B_AM_DN, 135, 400, 70, 40 },
   { B_AON, 226, 296, 78, 44 },
+  { B_VDN, 226, 368, 37, 40 }, { B_VUP, 267, 368, 37, 40 },
   { B_SOUND, 110, 263, 198, 28 },        // the sound name at the panel's top right
 };
 const Btn NBTNS[] = {                   // Nest panel on the face
@@ -2230,7 +2231,7 @@ void drawFields(int yc, int h, int m, uint16_t c) {
 }
 
 // renderSettings(): The Clock settings page: TIME panel (arrows, SET, Wi-Fi SYNC)
-//   and ALARM panel (arrows, ON/OFF, tappable sound name; volume: Sound page).
+//   and ALARM panel (arrows, ON/OFF, volume, tappable sound name).
 void renderSettings() {
   frame.fillScreen(C_BG);
   drawSButton(B_BACK, "< BACK", C_DATE, TFT_BLACK);
@@ -2269,7 +2270,18 @@ void renderSettings() {
   drawSArrow(B_AM_UP, true);  drawSArrow(B_AM_DN, false);
   drawFields(364, alarmH, alarmM, alarmOn ? C_HOUR : 0x8410);
   drawSButton(B_AON, alarmOn ? "ON" : "OFF", alarmOn ? C_OK : 0x4208, alarmOn ? TFT_BLACK : TFT_WHITE);
-  // (the alarm volume is on the Sound page since 1.6.0)
+  // volume: label, - +, percentage
+  frame.setFont(&fonts::DejaVu12);
+  frame.setTextColor(C_LABEL);
+  frame.setTextDatum(middle_center);
+  frame.drawString("VOLUME", 265, 356);
+  drawSButton(B_VDN, "-", 0x4208, TFT_WHITE);
+  drawSButton(B_VUP, "+", 0x4208, TFT_WHITE);
+  char vb[8];
+  snprintf(vb, sizeof(vb), "%d%%", alarmVol);
+  frame.setFont(&fonts::DejaVu18);
+  frame.setTextColor(alarmVol ? TFT_WHITE : C_BAD);
+  frame.drawString(alarmVol ? vb : "MUTE", 265, 426);
   {                                      // current alarm sound (tap to change)
     String nm = alarmFile.length() ? alarmFile.substring(alarmFile.lastIndexOf('/') + 1) : String("beep");
     frame.setFont(&fonts::DejaVu12);
@@ -4129,16 +4141,15 @@ void chimeService() {
   }
 }
 
-const Btn SNDBTNS[] = {                 // Sound page: VOLUME panel (voice, chime, alarm) + CHIME panel
+const Btn SNDBTNS[] = {                 // Sound page: VOLUME panel (voice, chime) + CHIME panel
   { B_BACK, 10, 8, 96, 44 },
-  { B_V_VDN, 96, 70, 48, 42 },  { B_V_VUP, 196, 70, 48, 42 },  { B_V_TEST, 250, 70, 54, 42 },
-  { B_C_VDN, 96, 122, 48, 42 }, { B_C_VUP, 196, 122, 48, 42 }, { B_C_TEST, 250, 122, 54, 42 },
-  { B_A_VDN, 96, 174, 48, 42 }, { B_A_VUP, 196, 174, 48, 42 }, { B_A_TEST, 250, 174, 54, 42 },
-  { B_C_ON, 222, 248, 76, 40 },
-  { B_C_SND, 10, 292, 300, 28 },         // the SOUND row (tap: pick a file)
-  { B_Q_ON, 222, 330, 76, 40 },
-  { B_QF_DN, 18, 396, 40, 40 },  { B_QF_UP, 114, 396, 40, 40 },
-  { B_QT_DN, 166, 396, 40, 40 }, { B_QT_UP, 262, 396, 40, 40 },
+  { B_V_VDN, 96, 70, 48, 44 },  { B_V_VUP, 196, 70, 48, 44 },  { B_V_TEST, 250, 70, 54, 44 },
+  { B_C_VDN, 96, 126, 48, 44 }, { B_C_VUP, 196, 126, 48, 44 }, { B_C_TEST, 250, 126, 54, 44 },
+  { B_C_ON, 222, 198, 76, 40 },
+  { B_C_SND, 10, 248, 300, 30 },         // the SOUND row (tap: pick a file)
+  { B_Q_ON, 222, 296, 76, 40 },
+  { B_QF_DN, 18, 370, 40, 40 },  { B_QF_UP, 114, 370, 40, 40 },
+  { B_QT_DN, 166, 370, 40, 40 }, { B_QT_UP, 262, 370, 40, 40 },
 };
 const int NSNDB = sizeof(SNDBTNS) / sizeof(SNDBTNS[0]);
 
@@ -4148,7 +4159,7 @@ void drawSndToggle(int id, bool on) {
   drawPageBtn(b->x, b->y, b->w, b->h, id, on ? "ON" : "OFF", on ? C_OK : C_PANEL, on ? TFT_BLACK : TFT_WHITE, true);
 }
 
-// renderSoundPage(): Settings > Sound - VOLUME panel (voice, chime, alarm: - / + / TEST,
+// renderSoundPage(): Settings > Sound - VOLUME panel (voice, chime: - / + / TEST,
 //   each previews ~0.5 s after the last tap) and CHIME panel (hourly chime ON/OFF,
 //   its sound, QUIET HOURS ON/OFF with FROM / TO - / +; greyed out while the chime is off).
 void drawFit(const String& t, int x, int y, int maxW, bool centre, uint16_t c,
@@ -4158,11 +4169,11 @@ void renderSoundPage() {
   drawPageHeader("Sound", false, false);
 
   // volumes
-  frame.drawRoundRect(10, 60, 300, 170, 12, C_WINRIM);
-  const char* names[3] = { "VOICE", "CHIME", "ALARM" };
-  const int dn[3] = { B_V_VDN, B_C_VDN, B_A_VDN }, up[3] = { B_V_VUP, B_C_VUP, B_A_VUP }, te[3] = { B_V_TEST, B_C_TEST, B_A_TEST };
-  const int vals[3] = { voiceVol, chimeVol, alarmVol };
-  for (int r = 0; r < 3; r++) {
+  frame.drawRoundRect(10, 60, 300, 120, 12, C_WINRIM);
+  const char* names[2] = { "VOICE", "CHIME" };
+  const int dn[2] = { B_V_VDN, B_C_VDN }, up[2] = { B_V_VUP, B_C_VUP }, te[2] = { B_V_TEST, B_C_TEST };
+  const int vals[2] = { voiceVol, chimeVol };
+  for (int r = 0; r < 2; r++) {
     const Btn* b = findBtn(SNDBTNS, NSNDB, dn[r]);
     int yc = b->y + b->h / 2;
     frame.setFont(&fonts::DejaVu18);
@@ -4186,26 +4197,26 @@ void renderSoundPage() {
   const uint16_t GREY = 0x4208;
   bool act = chimeOn;
   uint16_t lab = act ? C_LABEL : GREY;
-  frame.drawRoundRect(10, 240, 300, 232, 12, C_WINRIM);
+  frame.drawRoundRect(10, 190, 300, 280, 12, C_WINRIM);
   frame.setFont(&fonts::DejaVu18);
   frame.setTextColor(C_LABEL);
   frame.setTextDatum(middle_left);
-  frame.drawString("HOURLY CHIME", 22, 268);
+  frame.drawString("HOURLY CHIME", 22, 218);
   drawSndToggle(B_C_ON, chimeOn);
   frame.setFont(&fonts::DejaVu12);
   frame.setTextDatum(middle_left);
   frame.setTextColor(C_LABEL);
-  frame.drawString("SOUND", 22, 306);
+  frame.drawString("SOUND", 22, 263);
   String nm = chimeFile.length() ? chimeFile.substring(chimeFile.lastIndexOf('/') + 1) : String("bell (built-in)");
   frame.setTextDatum(middle_right);
   frame.setTextColor(pressedBtn == B_C_SND ? C_HOUR : C_DATE);
-  frame.drawString(fitText(nm, 200, false) + "  >", 298, 306);
-  frame.drawFastHLine(22, 322, 276, 0x31A6);
+  frame.drawString(fitText(nm, 200, false) + "  >", 298, 263);
+  frame.drawFastHLine(22, 286, 276, 0x31A6);
 
   frame.setFont(&fonts::DejaVu18);
   frame.setTextColor(lab);
   frame.setTextDatum(middle_left);
-  frame.drawString("QUIET HOURS", 22, 350);
+  frame.drawString("QUIET HOURS", 22, 316);
   {
     const Btn* q = findBtn(SNDBTNS, NSNDB, B_Q_ON);
     if (act) drawSndToggle(B_Q_ON, quietOn);
@@ -4214,8 +4225,8 @@ void renderSoundPage() {
   frame.setFont(&fonts::DejaVu12);
   frame.setTextColor(lab);
   frame.setTextDatum(middle_center);
-  frame.drawString("FROM", 86, 384);
-  frame.drawString("TO", 234, 384);
+  frame.drawString("FROM", 86, 356);
+  frame.drawString("TO", 234, 356);
   const int qb[4] = { B_QF_DN, B_QF_UP, B_QT_DN, B_QT_UP };
   for (int i = 0; i < 4; i++) {
     const Btn* b = findBtn(SNDBTNS, NSNDB, qb[i]);
@@ -4226,15 +4237,15 @@ void renderSoundPage() {
   frame.setFont(&fonts::DejaVu40);
   frame.setTextColor(qc);
   frame.setTextDatum(middle_center);
-  snprintf(hb, sizeof(hb), "%02d", quietFrom); frame.drawString(hb, 86, 417);
-  snprintf(hb, sizeof(hb), "%02d", quietTo);   frame.drawString(hb, 234, 417);
+  snprintf(hb, sizeof(hb), "%02d", quietFrom); frame.drawString(hb, 86, 391);
+  snprintf(hb, sizeof(hb), "%02d", quietTo);   frame.drawString(hb, 234, 391);
   frame.setFont(&fonts::DejaVu18);
   frame.setTextColor(lab);
-  frame.drawString("->", 160, 417);
+  frame.drawString("->", 160, 391);
   frame.setFont(&fonts::DejaVu12);
   if (millis() < savedMsgUntil) {
     frame.setTextColor(savedMsgColor);
-    frame.drawString(savedMsg, 160, 456);
+    frame.drawString(savedMsg, 160, 440);
   } else {
     char q[40];
     if (!act) strcpy(q, "chime is off");
@@ -4242,7 +4253,7 @@ void renderSoundPage() {
     else if (quietFrom == quietTo) strcpy(q, "FROM = TO: no quiet hours");
     else snprintf(q, sizeof(q), "no chime %02d:00 - %02d:59", quietFrom, (quietTo + 23) % 24);
     frame.setTextColor(act ? C_DIM : GREY);
-    frame.drawString(q, 160, 456);
+    frame.drawString(q, 160, 440);
   }
   if (alarmRinging) drawRinging();
   frame.pushSprite(0, 0);
@@ -4256,7 +4267,6 @@ void openSoundPage() { screen = SCREEN_SOUND; lastTouchMs = millis(); renderSoun
 void saveSound() {
   prefs.putInt("chVol", chimeVol);
   prefs.putInt("voiceVol", voiceVol);
-  prefs.putInt("alVol", alarmVol);
   prefs.putInt("chQF", quietFrom);
   prefs.putInt("chQT", quietTo);
 }
@@ -4274,9 +4284,6 @@ void pressSound(int id) {
     case B_V_VDN: voiceVol = max(10, (voiceVol + 4) / 5 * 5 - 5); voiceVolChangedAt = millis(); break;
     case B_V_VUP: voiceVol = min(100, voiceVol / 5 * 5 + 5); voiceVolChangedAt = millis(); break;
     case B_V_TEST: if (speakPlaying) speakPlaying = false; else speakTime(); break;
-    case B_A_VDN: alarmVol = max(0, (alarmVol + 4) / 5 * 5 - 5); setAlarmVolume(alarmVol); volChangedAt = millis(); break;
-    case B_A_VUP: alarmVol = min(100, alarmVol / 5 * 5 + 5); setAlarmVolume(alarmVol); volChangedAt = millis(); break;
-    case B_A_TEST: volChangedAt = millis() - 1000; break;      // three beeps at the alarm volume
     case B_C_SND: saveSound(); endChime(); pressedBtn = B_NONE; openSoundPicker(true); return;
     case B_Q_ON: quietOn = !quietOn; prefs.putBool("chQt", quietOn); break;
     case B_QF_UP: quietFrom = (quietFrom + 1) % 24; break;
@@ -4684,7 +4691,7 @@ bool isArrow(int id) {
          id == B_AH_UP || id == B_AH_DN || id == B_AM_UP || id == B_AM_DN ||
          id == B_N_UP || id == B_N_DN || id == B_VDN || id == B_VUP ||
          id == B_C_VDN || id == B_C_VUP || id == B_QF_UP || id == B_QF_DN || id == B_QT_UP || id == B_QT_DN ||
-         id == B_V_VDN || id == B_V_VUP || id == B_A_VDN || id == B_A_VUP;
+         id == B_V_VDN || id == B_V_VUP;
 }
 
 // pressSettings(): Clock page buttons.
@@ -4716,6 +4723,12 @@ void pressSettings(int id) {
       savedMsg = alarmOn ? "Alarm on" : "Alarm off"; savedMsgColor = C_OK; savedMsgUntil = millis() + 1500;
       break;
     case B_TEST: if (alarmRinging) stopAlarm(); else ringClockAlarm(true); break;
+    case B_VDN: case B_VUP:
+      alarmVol = constrain(alarmVol + (id == B_VUP ? 10 : -10), 0, 100);
+      setAlarmVolume(alarmVol);
+      prefs.putInt("alVol", alarmVol);
+      volChangedAt = millis();           // three beeps once you stop tapping
+      break;
     case B_SOUND: pressedBtn = B_NONE; openSoundPicker(false); return;
     case B_BACK: saveAlarm(); pressedBtn = B_NONE; openSettings(); return;
   }
