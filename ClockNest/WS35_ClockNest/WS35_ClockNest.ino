@@ -185,7 +185,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.5.0"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.5.1"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -5010,19 +5010,20 @@ void micService() {
 
 // ============================================================================
 // SPOKEN ANSWERS (step 5): clips made on the Mac (Python/make_voice_clips),
-// copied to /voice on the SD card: 16-bit mono WAV (24 kHz). The answer is
-// built from them in PSRAM (each clip trimmed of its silence, 40 ms between)
-// and played at the chime volume while the answer card shows.
+// copied to /voice on the SD card: 16-bit mono WAV (24 kHz). A whole-sentence
+// clip is played if there is one (/voice/time/tHHMM, /voice/nest/...), else
+// the answer is joined from single words (trimmed, 40 ms between). Raised to
+// full level, played at the chime volume while the answer card shows.
 //   say time | say nest   speak an answer now (test)
 // ============================================================================
 const int SPEAK_MAX_S = 10;
 bool speakAmp = false;
 
 // speakAppend(): Adds one clip (/voice/<name>.wav) to speakBuf. false if missing.
-bool speakAppend(const char* name, int& len, int cap) {
+bool speakAppend(const char* name, int& len, int cap, bool quiet = false) {
   String path = sdFull(String("/voice/") + name + ".wav");
   FILE* f = fopen(path.c_str(), "rb");
-  if (!f) { Serial.printf("Speak: missing /voice/%s.wav\n", name); return false; }
+  if (!f) { if (!quiet) Serial.printf("Speak: missing /voice/%s.wav\n", name); return false; }
   uint8_t h[12];
   bool ok = fread(h, 1, 12, f) == 12 && !memcmp(h, "RIFF", 4) && !memcmp(h + 8, "WAVE", 4);
   uint32_t dataLen = 0; uint16_t ch = 1, bits = 16; uint32_t rate = 24000;
@@ -5060,8 +5061,10 @@ bool speakAppend(const char* name, int& len, int cap) {
   return true;
 }
 
-// speakClips(): Joins the named clips and starts playing them.
-void speakClips(const std::vector<String>& names) {
+// speakClips(): Plays the whole-sentence clip 'sentence' (e.g. "time/t1423") if the
+//   card has it - it sounds natural - else joins the single-word clips 'names'.
+//   The result is raised to full level (the Mac's clips are recorded quiet).
+void speakClips(const String& sentence, const std::vector<String>& names) {
   if (!audioOk || alarmRinging || chimeActive || micAmp || usbDriveOn || speakPlaying) return;
   const int cap = 48000 * SPEAK_MAX_S;
   if (!speakBuf) speakBuf = (int16_t*)ps_malloc(cap * 2);
@@ -5069,9 +5072,14 @@ void speakClips(const std::vector<String>& names) {
   bool was = sdMounted;
   if (sdMount(false) != ESP_OK) { Serial.println("Speak: no SD card"); return; }
   int len = 0;
-  for (auto& n : names) speakAppend(n.c_str(), len, cap);
+  if (!sentence.length() || !speakAppend(sentence.c_str(), len, cap, true))
+    for (auto& n : names) speakAppend(n.c_str(), len, cap);
   if (!was) sdUnmount();
   if (!len) return;
+  int peak = 1;                          // normalise: loudest sample to ~90 % of full scale
+  for (int i = 0; i < len; i++) peak = max(peak, abs((int)speakBuf[i]));
+  float g = min(29500.0f / peak, 12.0f);
+  if (g > 1.05f) for (int i = 0; i < len; i++) speakBuf[i] = (int16_t)lroundf(speakBuf[i] * g);
   speakLen = len;
   setAlarmVolume(max(chimeVol, 30));
   ampOn(true);
@@ -5094,6 +5102,8 @@ void speakTime() {
   if (!nowLocal(t)) return;
   std::vector<String> v;
   char b[8];
+  snprintf(b, sizeof(b), "t%02d%02d", t.tm_hour, t.tm_min);
+  String sentence = String("time/") + b;
   v.push_back("its");
   if (t.tm_hour >= 1 && t.tm_hour <= 9) v.push_back("oh");
   snprintf(b, sizeof(b), "n%02d", t.tm_hour); v.push_back(b);
@@ -5102,7 +5112,7 @@ void speakTime() {
     if (t.tm_min <= 9) v.push_back("oh");
     snprintf(b, sizeof(b), "n%02d", t.tm_min); v.push_back(b);
   }
-  speakClips(v);
+  speakClips(sentence, v);
 }
 
 // speakNest(): "The Nest is on, heating to sixty-eight degrees." etc. (same facts as the card)
@@ -5112,6 +5122,9 @@ void speakNest() {
   st = nest;
   xSemaphoreGive(nestLock);
   std::vector<String> v;
+  String sentence;                       // the whole-sentence clip, if there is one
+  // "68" -> "68", "21.5" -> "21_5", "21.0" -> "21" (as make_voice_clips.py names them)
+  auto tname = [](const String& t) { int w = t.toInt(); return t.indexOf(".5") >= 0 ? String(w) + "_5" : String(w); };
   if (!nestConfigured()) v.push_back("nest_not_set");
   else if (!st.valid) v.push_back("nest_unknown");
   else {
@@ -5119,19 +5132,25 @@ void speakNest() {
     String heat = fmtTemp(st.heatC, f), cool = fmtTemp(st.coolC, f);
     bool heating = !strcmp(st.hvac, "HEATING"), cooling = !strcmp(st.hvac, "COOLING");
     if (eco || !strcmp(st.mode, "OFF") || !st.mode[0]) {
+      sentence = eco ? "nest/off_eco" : "nest/off";
       v.push_back("nest_off");
       if (eco) v.push_back("eco");
     } else {
+      const char* kind = nullptr;
+      String tmp;
+      if (!strcmp(st.mode, "HEAT"))      { kind = heating ? "heating_to" : "heat_set"; tmp = heat; }
+      else if (!strcmp(st.mode, "COOL")) { kind = cooling ? "cooling_to" : "cool_set"; tmp = cool; }
+      else if (heating) { kind = "heating_to"; tmp = heat; }
+      else if (cooling) { kind = "cooling_to"; tmp = cool; }
       v.push_back("nest_on");
-      if (!strcmp(st.mode, "HEAT"))      { v.push_back(heating ? "heating_to" : "heat_set"); numClips(v, heat); }
-      else if (!strcmp(st.mode, "COOL")) { v.push_back(cooling ? "cooling_to" : "cool_set"); numClips(v, cool); }
-      else if (heating) { v.push_back("heating_to"); numClips(v, heat); }
-      else if (cooling) { v.push_back("cooling_to"); numClips(v, cool); }
-      else { v.push_back("auto_between"); numClips(v, heat); v.push_back("and"); numClips(v, cool); }
+      if (kind) {
+        sentence = String("nest/") + kind + "_" + tname(tmp);
+        v.push_back(kind); numClips(v, tmp);
+      } else { v.push_back("auto_between"); numClips(v, heat); v.push_back("and"); numClips(v, cool); }
       v.push_back("degrees");
     }
   }
-  speakClips(v);
+  speakClips(sentence, v);
 }
 
 // speakService(): Called every loop(): amp off and the alarm volume back after speaking.
