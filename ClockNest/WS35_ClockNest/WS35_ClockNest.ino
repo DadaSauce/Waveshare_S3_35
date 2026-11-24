@@ -192,7 +192,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.3.3"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.3.4"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -5324,6 +5324,7 @@ static const sr_cmd_t VOICE_CMDS[] = {
   { VC_TIME, "what is the time" },
   { VC_TIME, "tell me the time" },
   { VC_NEST, "is the nest on" },
+  { VC_NEST, "is nest on" },
   { VC_NEST, "is the heating on" },
   { VC_NEST, "is the thermostat on" },
 };
@@ -5413,9 +5414,8 @@ void voiceService() {
       }
     } else if (ev == 1) {
       voiceCmds++;
-      int p = voicePhrase;
-      Out.printf("Voice: heard \"%s\" -> %s\n", (p >= 0 && p < N_VOICE_CMDS) ? VOICE_CMDS[p].str : "?",
-                 voiceCmd == VC_TIME ? "TIME" : voiceCmd == VC_NEST ? "NEST" : "?");
+      // (only the command is reliable: MultiNet numbers the phrases in its own order)
+      Out.printf("Voice: heard a %s question\n", voiceCmd == VC_TIME ? "TIME" : voiceCmd == VC_NEST ? "NEST" : "?");
     } else {
       voiceTimeouts++;
       Serial.println("Voice: no question heard (timeout)");
