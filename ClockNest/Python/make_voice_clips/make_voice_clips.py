@@ -3,23 +3,23 @@
 make_voice_clips.py - ClockNest's spoken answers, recorded with macOS `say`.
 
 ClockNest (Waveshare ESP32-S3 3.5") answers "What time is it?" and
-"Is the Nest on?" out loud. Whole sentences sound natural, so they are
-recorded whole:
+"Is the Nest on?" out loud by joining short clips (voice/*.wav, ~116 files,
+~3 MB):  "It's" + "fourteen" + "twenty-three",
+         "The Nest is on," + "heating to" + "sixty-eight" + "degrees."
+Optional (--sentences): whole sentences that ClockNest plays instead when
+they're on the card - smoother, but ~1,800 more files (~150 MB):
     voice/time/t1423.wav          "It's fourteen twenty-three."   (all 1440 minutes)
     voice/nest/heating_to_68.wav  "The Nest is on, heating to sixty-eight degrees."
-    voice/nest/heat_set_21_5.wav  "... heat mode, set to twenty-one point five degrees."
-plus single words (voice/*.wav) that ClockNest joins when no sentence fits
-(e.g. Auto mode: "between 68 and 75 degrees").
 The ESP32's own speech engine only speaks Chinese, so the English clips are
-made here once, on a Mac, and copied to the SD card's /voice folder
-(about 1,800 files, ~150 MB; a card reader is quicker than USB DRIVE).
+made here once, on a Mac, and copied to the SD card's /voice folder.
+For a natural sound use an Enhanced / Premium voice (see below).
 
 Run (on the Mac):
     python3 make_voice_clips.py                  # voice Daniel (British male), into ./voice
     python3 make_voice_clips.py -v "Jamie (Premium)"   # a better voice (download it first:
                                                  #  System Settings > Accessibility > Spoken
                                                  #  Content > System voice > Manage Voices)
-    python3 make_voice_clips.py --words-only     # just the ~116 single words (quick)
+    python3 make_voice_clips.py --sentences      # also the whole sentences (~150 MB)
     python3 make_voice_clips.py -o /Volumes/SD   # straight onto the card (makes /voice there)
     say -v '?' | grep en_GB                      # British voices on this Mac
 
@@ -115,19 +115,19 @@ def main():
     ap.add_argument("-v", "--voice", default="Daniel", help="macOS voice (default Daniel, British male)")
     ap.add_argument("-o", "--out", default=".", help="folder to put the 'voice' folder in (default: here)")
     ap.add_argument("-r", "--rate", type=int, default=0, help="speaking rate, words per minute (default: the voice's own)")
-    ap.add_argument("--words-only", action="store_true", help="only the single-word clips (no sentences)")
+    ap.add_argument("--sentences", action="store_true", help="also record whole sentences (~1,800 files, ~150 MB)")
     a = ap.parse_args()
 
     if sys.platform != "darwin":
         sys.exit("This needs a Mac (it uses the 'say' command).")
     out = os.path.join(a.out, "voice")
-    for sub in ("", "time", "nest"):
+    for sub in ("", "time", "nest") if a.sentences else ("",):
         os.makedirs(os.path.join(out, sub), exist_ok=True)
 
     clips = dict(PHRASES)
     for n in range(100):
         clips["n%02d" % n] = words(n)
-    if not a.words_only:
+    if a.sentences:
         clips.update(sentences())
 
     for i, (name, text) in enumerate(sorted(clips.items()), 1):
