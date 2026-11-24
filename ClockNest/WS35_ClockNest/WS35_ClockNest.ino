@@ -4,33 +4,19 @@
    Version: see CLOCKNEST_VERSION below (bump it with every change you upload)
   =============================================================================
   THE FACE (upright)
-    top half   the clock, always 24-hour - three faces, chosen on
-               Settings > Clock (FACE) or with the "face" command:
-               JUMP (default) jump-hour retrograde clock: the minute hand
-                 sweeps a 116 deg fan 00 -> 60 and snaps back at the top of
-                 the hour while the amber hour digits roll; cyan seconds track.
-               ANALOG the round Desk Pet's analog look: white hour ticks,
-                 grey minute ticks, bold 12 / 3 / 6 / 9, amber hour, white
-                 minute and cyan seconds hands, cyan centre cap.
-               DIGITAL the Kindle Home Hub's style (clock_fonts.h): big amber
-                 HH:MM with cyan seconds, weekday in white, full date in sky
-                 blue. It shows its own date, so the date corners stay empty
-                 and all status icons + the bell sit in one row on top.
-    corners    top left: Wi-Fi and Bluetooth status icons
-                 (grey = off, lit = on and connected, red cross = on but not
-                 connected / no paired phone), Nest under Wi-Fi (flame =
-                 heating, snowflake = cooling, grey = idle / off); analog
-                 face: one column - Wi-Fi, Bluetooth, Nest, chime
-               chime note (amber = hourly chime on, hollow grey = quiet
-                 hours now, none = chime off): jump hour = next to the alarm
-                 bell over the weekday, analog = under the Nest, digital =
-                 after the bell in the top row, sideways = under Bluetooth
+    top half   the digital clock, 24-hour, in the Kindle Home Hub's style
+               (clock_fonts.h): big amber HH:MM with cyan seconds, weekday
+               in white, full date in sky blue.
+               (The jump-hour and analog faces were removed in 1.3.6.)
+    top row    Wi-Fi and Bluetooth status icons (grey = off, lit = on and
+                 connected, red cross = on but not connected / no paired
+                 phone), Nest (flame = heating, snowflake = cooling, grey =
+                 idle / off), alarm bell (amber = on, flashing = ringing,
+                 none = off), chime note (amber = hourly chime on, hollow
+                 grey = quiet hours now, none = chime off)
                top right: battery - fill shows the charge (red < 10%,
                  yellow < 35%, green), lightning bolt while charging
                top center: a small handle - swipe down here for settings
-               bottom left: weekday, with the alarm bell above it
-                 (amber = on, flashing = ringing, none = alarm off)
-               bottom right: day, with the month above it
     bottom     weather (now + today and 2 days) or the Nest thermostat - tap
     half       the WEATHER / NEST pill to switch. The Nest panel goes back to
                weather after 15 s without a touch.
@@ -40,7 +26,7 @@
 
   TURN IT (motion sensor)
     upright / upside down   the face above (picture turned to read correctly)
-    turned 90 deg left      the chosen clock face alone, large, with Wi-Fi, BT,
+    turned 90 deg left      the digital clock alone, large, with Wi-Fi, BT,
                             Nest, battery
     turned 90 deg right     full-screen weather: now + 7 days
     (Serial: orient | orient flip | orient swap | orient off | orient on)
@@ -48,7 +34,7 @@
   SETTINGS - swipe down from the top edge; the grid slides down over the
   clock. Swipe up (or DONE) to close; < BACK on a page returns to the grid.
   After 20 s without a touch, settings slide away back to the clock.
-    Clock      FACE (jump / analog / digital), time + SET, Wi-Fi SYNC;
+    Clock      time + SET, Wi-Fi SYNC;
                alarm time, ON/OFF, VOLUME
                (three beeps at the new level), alarm sound (tap its name:
                an MP3 / AAC / FLAC / WAV / OGG on the SD card, or the beep)
@@ -122,10 +108,8 @@
     mic gain [0-10]                   mic gain, 0-30 dB in 3 dB steps (default 10)
     mic boost [0-7]                   extra digital mic gain, 0-42 dB in 6 dB steps (default 5)
     bl <10-100>                       battery brightness % (time is always 24-hour)
-    face [jump|analog|digital]        clock face (no word = next face)
     alarm HH:MM | on | off | test     alarm;  snd = alarm sound status
     chime [on|off|test|vol <0-100>|quiet on|off|HH-HH]   hourly chime
-    demo                              show the hour change now
     city <ZIP or name> / loc <lat>,<lon> / wx    weather place / status
     sd [path]                         card info + list a folder
     power                             time asleep, wake count by reason, battery
@@ -183,7 +167,7 @@
 
   MAP OF THIS FILE (search for the capitalised section names):
     BOARD, COLORS, CLOCK GEOMETRY, SETTINGS / STATE, I2C, AUDIO, TIME HELPERS,
-    NEST, WEATHER, WI-FI + NTP, DRAWING, BATTERY, ANALOG AND DIGITAL FACES,
+    NEST, WEATHER, WI-FI + NTP, DRAWING, BATTERY, DIGITAL FACE,
     SIDEWAYS SCREENS, SETTINGS
     SCREEN, BLUETOOTH, SHARED PAGE WIDGETS, BLUETOOTH PAGE, WI-FI PAGE,
     ON-SCREEN KEYBOARD, SD CARD, WEATHER SETTINGS PAGE, ALARM MUSIC, USB DRIVE
@@ -192,7 +176,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.3.5"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.3.6"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -327,12 +311,8 @@ int W = 320, H = 480;                    // current frame size (480 x 320 when s
 // ============================================================================
 const uint16_t C_BG     = TFT_BLACK;
 const uint16_t C_ARC    = 0x4208;
-const uint16_t C_TICK   = 0x8410;
-const uint16_t C_TICK5  = 0xFFFF;
 const uint16_t C_LABEL  = 0xDEFB;
-const uint16_t C_HAND   = 0xFFFF;
 const uint16_t C_SECON  = 0x07FF;
-const uint16_t C_SECOFF = 0x2104;
 const uint16_t C_HOUR   = 0xFD80;       // amber
 const uint16_t C_WINRIM = 0x8410;
 const uint16_t C_DATE   = 0x2D7F;       // sky blue
@@ -343,45 +323,6 @@ const uint16_t C_PANEL  = 0x18E3;       // dark button
 const uint16_t C_DIM    = 0x8410;
 const uint16_t C_RADIO_OFF = 0x3186;      // status icon that is off
 
-// ============================================================================
-// CLOCK GEOMETRY (TOP HALF)
-// ----------------------------------------------------------------------------
-// Every size and position of the jump-hour clock. They are variables, not
-// constants, because turning the board sideways swaps in the big layout
-// (setClockGeometry). Angles: 0 deg = straight up, the fan spans +-58 deg.
-// ============================================================================
-// clock geometry: portrait values here; setClockGeometry(true) switches to
-// the big landscape clock (same design as WS35_JumpHour)
-int   PX = 160, PY = 168;               // pivot, just inside the window top
-const float SPAN = 58;
-float R_ARC = 140, R_T5 = 120, R_T1 = 129, R_TOUT = 137, R_LABEL = 151;
-float R_S_IN = 88, R_S_OUT = 99;
-float R_HAND0 = 20, R_HAND = 113, W_HAND = 9;
-int   WIN_W = 104, WIN_H = 66, WIN_X = PX - WIN_W / 2, WIN_Y = 165;
-int   WIN_PAD = 4;
-float TICK5_W = 1.2f;
-const lgfx::IFont* labelFont = &fonts::DejaVu12;
-const lgfx::IFont* hourFont = &fonts::DejaVu56;
-
-// setClockGeometry(): Switches every clock dimension (pivot, radii, hour window, fonts) between the
-//   portrait layout and the big sideways clock. Called on rotation; all the clock
-//   drawing functions read these globals, so the same code draws both sizes.
-void setClockGeometry(bool land) {
-  if (land) {
-    PX = 240; PY = 222;
-    R_ARC = 196; R_T5 = 168; R_T1 = 180; R_TOUT = 192; R_LABEL = 207;
-    R_S_IN = 126; R_S_OUT = 140; R_HAND0 = 26; R_HAND = 160; W_HAND = 12;
-    WIN_W = 150; WIN_H = 96; WIN_Y = 218; WIN_PAD = 5; TICK5_W = 1.5f;
-    labelFont = &fonts::DejaVu18; hourFont = &fonts::DejaVu72;
-  } else {
-    PX = 160; PY = 168;
-    R_ARC = 140; R_T5 = 120; R_T1 = 129; R_TOUT = 137; R_LABEL = 151;
-    R_S_IN = 88; R_S_OUT = 99; R_HAND0 = 20; R_HAND = 113; W_HAND = 9;
-    WIN_W = 104; WIN_H = 66; WIN_Y = 165; WIN_PAD = 4; TICK5_W = 1.2f;
-    labelFont = &fonts::DejaVu12; hourFont = &fonts::DejaVu56;
-  }
-  WIN_X = PX - WIN_W / 2;
-}
 
 // orientation (motion sensor): 0 upright, 1 sideways = weather (turned right),
 // 2 sideways = clock (turned left), 3 upside down (normal layout, rotated 180)
@@ -410,11 +351,6 @@ unsigned long wifiJoinStart = 0;         // when the last connect attempt began
 NimBLECharacteristic* txChar = nullptr;
 volatile bool bleConnected = false, bleSecure = false, bleHasCmd = false;
 String bleInbox;
-// clock face: the jump-hour retrograde dial, a classic analog dial, or a big
-// seven-segment digital clock. Same corners (icons, date, bell) on all three.
-const int FACE_JUMP = 0, FACE_ANALOG = 1, FACE_DIGITAL = 2, N_FACES = 3;
-const char* FACE_NAMES[N_FACES] = { "JUMP", "ANALOG", "DIGITAL" };
-int faceStyle = FACE_JUMP;               // saved as "face"
 const unsigned long SETTINGS_IDLE_MS = 20000;   // settings slide away after 20 s without a touch
 bool holdPush = false;                   // draw a frame but don't show it yet (slide animations)
 bool swipeArmed = false;                 // a finger went down where a swipe can start
@@ -457,12 +393,8 @@ volatile unsigned long ntpQuietUntil = 0;   // a sync was just asked for: hold H
 time_t lastSyncOk = 0;
 bool rtcFound = false, rtcValidAtBoot = false;
 
-bool demoActive = false;                // demo: hh:59:55, back after 8 s
-long demoOffset = 0;
-unsigned long demoStart = 0;
 
 int shownHour = -1, shownSec = -1;
-float shownHand = 0;
 
 const int SCREEN_FACE = 0, SCREEN_SETTINGS = 1, SCREEN_MENU = 2, SCREEN_SD = 3, SCREEN_WX = 4,
           SCREEN_WIFI = 5, SCREEN_KBD = 6, SCREEN_BT = 7, SCREEN_DISP = 8, SCREEN_USB = 9,
@@ -503,7 +435,7 @@ enum { B_NONE = 0, B_DONE, B_TH_UP, B_TH_DN, B_TM_UP, B_TM_DN, B_SET,
        B_TILE_WX, B_K0, B_K1, B_K2, B_K3, B_K4, B_K5, B_K6, B_K7, B_K8, B_K9, B_KDEL, B_KOK,
        B_TILE_WIFI, B_TILE_BT, B_TOGGLE, B_W_UP, B_W_DN, B_W_SCAN, B_KB_SHOW,
        B_BT_NEWPIN, B_BT_FORGET, B_BT_DISC,
-       B_TILE_DISP, B_D_BLDN, B_D_BLUP, B_D_SLPDN, B_D_SLPUP, B_D_KWIFI, B_D_KBT, B_D_KMOT, B_FACE,
+       B_TILE_DISP, B_D_BLDN, B_D_BLUP, B_D_SLPDN, B_D_SLPUP, B_D_KWIFI, B_D_KBT, B_D_KMOT,
        B_TILE_SOUND, B_TILE_RADIO, B_C_ON, B_C_VDN, B_C_VUP, B_C_TEST, B_C_SND,
        B_Q_ON, B_QF_UP, B_QF_DN, B_QT_UP, B_QT_DN };
 // settings grid: 2 columns x 4 rows of tiles; add new pages here
@@ -519,7 +451,7 @@ const Btn MBTNS[] = {
 };
 const int NMB = sizeof(MBTNS) / sizeof(MBTNS[0]);
 const Btn SBTNS[] = {                   // Clock page (portrait)
-  { B_BACK, 10, 8, 96, 44 },  { B_FACE, 214, 8, 96, 44 },
+  { B_BACK, 10, 8, 96, 44 },
   { B_TH_UP, 45, 88, 70, 40 },  { B_TH_DN, 45, 196, 70, 40 },
   { B_TM_UP, 135, 88, 70, 40 }, { B_TM_DN, 135, 196, 70, 40 },
   { B_SET, 226, 94, 78, 44 },  { B_WSYNC, 226, 170, 78, 56 },
@@ -921,10 +853,10 @@ void rtcWrite(time_t t) {
 bool timeValid() { return time(nullptr) > 1700000000; }
 
 // nowLocal(): Fills 't' with the local time (time zone + DST applied). Returns false if the
-//   clock has never been set. In demo mode it adds the demo offset.
+//   clock has never been set.
 bool nowLocal(struct tm& t) {
   if (!timeValid()) return false;
-  time_t n = time(nullptr) + (demoActive ? demoOffset : 0);
+  time_t n = time(nullptr);
   localtime_r(&n, &t);
   return true;
 }
@@ -1369,138 +1301,12 @@ void wifiStart() {
 // then pushed to the display in one go (render()). Drawing off-screen means
 // no flicker even though the whole frame is redrawn every second.
 // ============================================================================
-void polar(float deg, float r, int& x, int& y) {
-  float a = deg * (PI / 180.0f);
-  x = PX + (int)lroundf(r * sinf(a));
-  y = PY - (int)lroundf(r * cosf(a));
-}
-
-// minuteToDeg(): Maps minutes 0..60 onto the fan: -58 deg (00) .. +58 deg (60).
-float minuteToDeg(float m) { return -SPAN + m * (2 * SPAN / 60.0f); }
-
-// hourShown(): Hour as displayed (always 24-hour: 00-23).
-int hourShown(int h) { return h; }
-
-// drawFan(): Draws the retrograde dial: the arc, 61 minute ticks (every 5th long and
-//   white) and the 00 / 15 / 30 / 45 / 60 labels.
-void drawFan() {
-  frame.drawArc(PX, PY, R_ARC + 1, R_ARC, 270 - SPAN, 270 + SPAN, C_ARC);
-  for (int m = 0; m <= 60; m++) {
-    bool five = (m % 5 == 0);
-    int x1, y1, x2, y2;
-    float deg = minuteToDeg(m);
-    polar(deg, five ? R_T5 : R_T1, x1, y1);
-    polar(deg, R_TOUT, x2, y2);
-    if (five) frame.drawWideLine(x1, y1, x2, y2, TICK5_W, C_TICK5);
-    else      frame.drawLine(x1, y1, x2, y2, C_TICK);
-  }
-  frame.setFont(labelFont);
-  frame.setTextColor(C_LABEL);
-  frame.setTextDatum(middle_center);
-  const char* lab[5] = { "00", "15", "30", "45", "60" };
-  for (int i = 0; i < 5; i++) {
-    int x, y;
-    polar(minuteToDeg(i * 15), R_LABEL, x, y);
-    frame.drawString(lab[i], x, y);
-  }
-}
-
-// drawSeconds(): Draws the 60-segment seconds track; segments up to 'sec' are lit cyan.
-void drawSeconds(int sec) {
-  for (int i = 0; i < 60; i++) {
-    float deg = minuteToDeg(i + 0.5f);
-    float half = (2 * SPAN / 60.0f) * 0.32f;
-    frame.fillArc(PX, PY, R_S_OUT, R_S_IN, deg + 270 - half, deg + 270 + half,
-                  i <= sec ? C_SECON : C_SECOFF);
-  }
-}
-
-// drawHand(): Draws the minute hand as a thin triangle from the hub out to R_HAND.
-void drawHand(float deg) {
-  int tx, ty;
-  polar(deg, R_HAND, tx, ty);
-  float a = deg * (PI / 180.0f);
-  float bx = PX + R_HAND0 * sinf(a), by = PY - R_HAND0 * cosf(a);
-  float nx = cosf(a) * W_HAND / 2, ny = sinf(a) * W_HAND / 2;
-  frame.fillTriangle(tx, ty, (int)(bx - nx), (int)(by - ny), (int)(bx + nx), (int)(by + ny), C_HAND);
-}
-
-// drawHourWindow(): Draws the amber hour digits in their window. 'roll' 0..1 animates the jump:
-//   the old hour slides up and out while the new one slides in from below
-//   (clipped to the window).
-void drawHourWindow(int from, int to, float roll, bool known) {
-  frame.drawRoundRect(WIN_X - WIN_PAD, WIN_Y - WIN_PAD, WIN_W + 2 * WIN_PAD, WIN_H + 2 * WIN_PAD, 2 * WIN_PAD, C_WINRIM);
-  frame.fillRect(WIN_X, WIN_Y, WIN_W, WIN_H, C_BG);
-  frame.setClipRect(WIN_X, WIN_Y, WIN_W, WIN_H);
-  frame.setFont(hourFont);
-  frame.setTextColor(C_HOUR);
-  frame.setTextDatum(middle_center);
-  int cx = WIN_X + WIN_W / 2, cy = WIN_Y + WIN_H / 2 + 2;
-  char b[4];
-  if (!known) frame.drawString("--", cx, cy);
-  else {
-    int off = (int)(roll * WIN_H);
-    snprintf(b, sizeof(b), "%02d", hourShown(from));
-    frame.drawString(b, cx, cy - off);
-    if (roll > 0) {
-      snprintf(b, sizeof(b), "%02d", hourShown(to));
-      frame.drawString(b, cx, cy - off + WIN_H);
-    }
-  }
-  frame.clearClipRect();
-}
-
 const char* WD[7] = { "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
 const char* MO[12] = { "JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC" };
 
 void drawAlarmBell(int cx, int cy, float sc, uint16_t c);   // (defined with the status icons)
 void drawChimeIcon(int cx, int cy, float sc);                // (defined with the status icons)
 bool ringBlink();                                            // (defined further down)
-
-// drawDate(): Weekday at the bottom left, day at the bottom right with the
-//   month above it - and the alarm bell, centered over the weekday's second
-//   letter, halfway up to the hour box (amber = on, flashing while ringing, none =
-//   off). Jump hour: bell and chime note side by side instead (see below).
-void drawDate(const struct tm& t, bool known) {
-  frame.setTextColor(C_DATE);
-  frame.setFont(&fonts::DejaVu24);
-  frame.setTextDatum(bottom_left);                       // weekday, bottom left
-  const char* wd = known ? WD[t.tm_wday] : "---";
-  frame.drawString(wd, 10, 236);
-  // vertically: halfway between the top line of the hour box and the top of the weekday
-  int by = ((WIN_Y - WIN_PAD) + (236 - frame.fontHeight())) / 2;
-  float isc = 1.0f;
-  int bx;
-  if (faceStyle == FACE_JUMP) {
-    // jump hour, both icons 20 px tall:
-    //   bell AND chime: across the width of "Tue" - bell's left edge at the
-    //     text's left, note's right edge at the end of "Tue" (same every day)
-    //   only one of them: centred over the weekday
-    float nsc = 20.0f / 23.0f;                                   // note: 23 px tall at scale 1
-    isc = 20.0f / 26.0f;                                         // bell: 26 px tall, 23 wide at scale 1
-    bool bell = alarmOn || alarmRinging;
-    int mid = 10 + frame.textWidth(wd) / 2;                      // centre of today's weekday
-    if (bell && chimeOn) {
-      bx = 10 + (int)lroundf(11.5f * isc);
-      drawChimeIcon(10 + frame.textWidth("Tue") - (int)lroundf(9 * nsc), by, nsc);   // (note spans cx-9..cx+9)
-    } else {
-      bx = mid;
-      drawChimeIcon(mid, by, nsc);                               // (draws nothing if the chime is off)
-    }
-  } else {
-    // analog: the bell alone, centered over the weekday's second letter
-    char c1[2] = { wd[0], 0 }, c2[2] = { wd[1], 0 };
-    bx = 10 + frame.textWidth(c1) + frame.textWidth(c2) / 2;
-  }
-  if (alarmRinging) { if (ringBlink()) drawAlarmBell(bx, by, 1.2f * isc, C_HOUR); }   // ringing: flash
-  else if (alarmOn) drawAlarmBell(bx, by, isc, C_HOUR);       // alarm off: no bell
-  frame.setTextDatum(bottom_right);                      // day, bottom right
-  char b[4];
-  snprintf(b, sizeof(b), "%02d", t.tm_mday);
-  frame.drawString(known ? b : "--", W - 10, 236);
-  frame.setFont(&fonts::DejaVu12);                       // month above the day
-  frame.drawString(known ? MO[t.tm_mon] : "---", W - 10, 208);
-}
 
 // drawGear(): Settings gear: 8 teeth around a disc with a hole (not used since
 //   settings open with a swipe; kept in case a gear is wanted again).
@@ -1751,28 +1557,17 @@ void drawChimeIcon(int cx, int cy, float sc) {
 
 // drawRadioIcons(): Wi-Fi, Bluetooth and Nest status in the top-left corner.
 //   Wi-Fi / BT: grey = off, lit = on and connected, red cross = on but not connected
-//   (for Bluetooth: no paired phone). The alarm bell is drawn with the date.
-//   oneRow = true (digital face): the Nest icon goes in the top row too, right
-//   of Bluetooth, instead of under Wi-Fi.
-void drawRadioIcons(bool oneRow) {
+//   (for Bluetooth: no paired phone). The bell and chime note follow in the
+//   same row (drawFaceBell).
+void drawRadioIcons() {
   const int y = ICON_Y0, wx = ICON_X0, st = ICON_STEP;
-  // where each icon goes (cell centres on the 34 px grid):
-  //   digital    one row:        Wi-Fi, BT, Nest (then bell + chime: drawFaceBell)
-  //   analog     one column:     Wi-Fi, BT, Nest, chime (upright only)
-  //   jump hour  2 x 2 corner:   Wi-Fi, BT / Nest (chime next to the alarm bell: drawDate);
-  //              a third icon in the top row would hit the dial's "15" label
-  //   sideways   2 x 2 corner:   Wi-Fi, BT / Nest, chime
-  bool column = (faceStyle == FACE_ANALOG && !isSideways());
-  int btX = column ? wx : wx + st, btY = column ? y + st : y;
-  int nX = oneRow ? wx + 2 * st : wx, nY = oneRow ? y : (column ? y + 2 * st : y + st);
+  // one row on the 34 px grid: Wi-Fi, BT, Nest (then bell + chime: drawFaceBell)
   bool wConn = WiFi.status() == WL_CONNECTED;
   drawWifiGlyph(wx, y, ICON_SC_WIFI, wifiOn ? C_DATE : C_RADIO_OFF);
   if (wifiOn && !wConn) drawCross(wx, y + 1, 10);
-  drawBtGlyph(btX, btY, ICON_SC_BT, btOn ? C_COOL : C_RADIO_OFF);
-  if (btOn && !bleSecure) drawCross(btX, btY + 1, 10);
-  drawNestIcon(nX, nY);
-  if (column) drawChimeIcon(wx, y + (nestConfigured() ? 3 : 2) * st, ICON_SC_NOTE);   // no Nest: moves up
-  else if (!oneRow && isSideways()) drawChimeIcon(wx + st, y + st, ICON_SC_NOTE);
+  drawBtGlyph(wx + st, y, ICON_SC_BT, btOn ? C_COOL : C_RADIO_OFF);
+  if (btOn && !bleSecure) drawCross(wx + st, y + 1, 10);
+  drawNestIcon(wx + 2 * st, y);
 }
 
 
@@ -2145,69 +1940,14 @@ void drawPanel() {
 }
 
 // ============================================================================
-// ANALOG AND DIGITAL FACES
+// DIGITAL FACE
 // ----------------------------------------------------------------------------
-// The two other clock faces (Settings > Clock > FACE). Each draws at any size
-// from a centre and a scale, so the same code makes the upright face (top
-// half) and the big sideways clock. The corners - status icons, battery,
-// date, alarm bell - are drawn around them exactly as for the jump face.
+// The clock face (the only one since 1.3.6), upright and sideways.
 // ============================================================================
-
-// facePt(): point at 'deg' (0 = 12 o'clock, clockwise) and radius r from cx, cy.
-void facePt(int cx, int cy, float deg, float r, float& x, float& y) {
-  float a = deg * (PI / 180.0f);
-  x = cx + r * sinf(a);
-  y = cy - r * cosf(a);
-}
-
-// drawFaceHand(): A tapered hand from a short tail behind the centre out to
-//   'len': 'w0' wide at the hub, 'w1' at the tip.
-void drawFaceHand(int cx, int cy, float deg, float len, float tail, float w0, float w1, uint16_t c) {
-  float x0, y0, x1, y1;
-  facePt(cx, cy, deg + 180, tail, x0, y0);
-  facePt(cx, cy, deg, len, x1, y1);
-  frame.drawWedgeLine(x0, y0, x1, y1, w0 / 2, w1 / 2, c);
-}
-
-// drawAnalogFace(): The analog face, same look as the round GC9A01 Desk Pet's
-//   analog clock (Gadgets/DeskPet_Round), without its date window (this face
-//   has the date in the corners): 60 ticks - every 5th longer and white, the
-//   rest dark grey - no outer ring, bold 12 / 3 / 6 / 9, amber hour hand,
-//   white minute hand, cyan seconds hand with a long tail, cyan centre cap.
-//   r = the ticks' outer radius; the round design is 113, so k scales it.
-void drawAnalogFace(int cx, int cy, int r, const struct tm& t, bool known) {
-  const uint16_t AMBER = frame.color565(255, 190, 60), CYAN = frame.color565(80, 220, 255),
-                 WHITE = frame.color565(240, 240, 240), DIM = frame.color565(70, 70, 70);
-  float k = r / 113.0f;
-  for (int m = 0; m < 60; m++) {         // ticks: hours bigger and white
-    float x0, y0, x1, y1;
-    bool big = m % 5 == 0;
-    facePt(cx, cy, m * 6, (big ? 100 : 106) * k, x0, y0);
-    facePt(cx, cy, m * 6, r, x1, y1);
-    frame.drawWideLine(x0, y0, x1, y1, (big ? 2.0f : 1.0f) * k, big ? WHITE : DIM);   // (half-width)
-  }
-  frame.setFont(k > 1.1f ? &fonts::FreeSansBold18pt7b : &fonts::FreeSansBold12pt7b);
-  frame.setTextColor(WHITE);
-  frame.setTextDatum(middle_center);
-  int n = (int)lroundf(84 * k);
-  frame.drawString("12", cx, cy - n);
-  frame.drawString("3", cx + n, cy + 1);
-  frame.drawString("6", cx, cy + n + 1);
-  frame.drawString("9", cx - n, cy + 1);
-  if (known) {
-    float sec = t.tm_sec, mins = t.tm_min + sec / 60.0f, hr = (t.tm_hour % 12) + mins / 60.0f;
-    // hands: angle, length, tail behind the centre, width - as on the round display
-    drawFaceHand(cx, cy, hr * 30,  55 * k, 10 * k, 9 * k, 9 * k, AMBER);
-    drawFaceHand(cx, cy, mins * 6, 82 * k, 12 * k, 6 * k, 6 * k, WHITE);
-    drawFaceHand(cx, cy, sec * 6,  96 * k, 22 * k, 2.5f * k, 2.5f * k, CYAN);
-  }
-  frame.fillSmoothCircle(cx, cy, 7 * k, CYAN);   // the centre cap
-  frame.fillSmoothCircle(cx, cy, 3 * k, C_BG);
-}
 
 // drawDigitalFace(): The Kindle Home Hub's digital face: big bold 24-hour
 //   HH:MM in amber with the seconds beside it (smaller, cyan), a thin amber
-//   rule, the weekday in white and the date in sky blue - the jump face's
+//   rule, the weekday in white and the date in sky blue - the old jump face's
 //   colours. The weekday is bold; all text is anti-aliased DejaVu Sans
 //   (clock_fonts.h). 'land' picks the sideways sizes. This face shows its own
 //   date, so the corner date isn't drawn with it; all the status icons and
@@ -2289,39 +2029,16 @@ void drawFaceBell() {
 // The two landscape layouts chosen by the motion sensor: turned left = the
 // big clock alone, turned right = a full-screen forecast.
 // ============================================================================
-void drawDateLandscape(const struct tm& t, bool known) {   // as in WS35_JumpHour
-  frame.setTextColor(C_DATE);
-  frame.setFont(&fonts::DejaVu40);
-  frame.setTextDatum(bottom_left);
-  frame.drawString(known ? WD[t.tm_wday] : "---", 22, H - 18);
-  frame.setTextDatum(bottom_right);
-  char b[4];
-  snprintf(b, sizeof(b), "%02d", t.tm_mday);
-  frame.drawString(known ? b : "--", W - 22, H - 18);
-  frame.setFont(&fonts::DejaVu24);
-  frame.drawString(known ? MO[t.tm_mon] : "---", W - 22, H - 66);
-}
-
 // renderLandscapeClock(): Sideways (turned left): the big clock alone, with
 //   the date, Wi-Fi / Bluetooth top left, battery top right, and a small bell
 //   next to the radio icons when the alarm is on (flashing while it rings).
 //   The corners are outside the dial's labels, so nothing overlaps.
-void renderLandscapeClock(float handDeg, int sec, int hFrom, int hTo, float roll, bool known, const struct tm& t) {
+void renderLandscapeClock(bool known, const struct tm& t) {
   frame.fillScreen(C_BG);
-  if (faceStyle == FACE_ANALOG) drawAnalogFace(W / 2, H / 2, 140, t, known);
-  else if (faceStyle == FACE_DIGITAL) drawDigitalFace(true, t, known);
-  else {
-    drawFan();
-    drawSeconds(known ? sec : -1);
-    drawHand(handDeg);
-    drawHourWindow(hFrom, hTo, roll, known);
-  }
-  if (faceStyle != FACE_DIGITAL) drawDateLandscape(t, known);   // (digital shows its own date)
-  drawRadioIcons(faceStyle == FACE_DIGITAL);   // same top-left spot as upright
+  drawDigitalFace(true, t, known);
+  drawRadioIcons();                  // same top row as upright
   drawBattery(W - 46);                   // top right
-  if (faceStyle == FACE_DIGITAL) drawFaceBell();                              // last in the icon row
-  else if (alarmRinging) { if (ringBlink()) drawAlarmBell(ICON_X0 + 2 * ICON_STEP, ICON_Y0, 1.2f * ICON_SC_BELL, C_HOUR); }
-  else if (alarmOn) drawAlarmBell(ICON_X0 + 2 * ICON_STEP, ICON_Y0, ICON_SC_BELL, C_HOUR);   // alarm set
+  drawFaceBell();                        // last in the icon row
   frame.pushSprite(0, 0);
 }
 
@@ -2424,25 +2141,13 @@ void renderLandscapeWeather(const struct tm& t, bool known) {
 // render(): Draws one complete frame into the PSRAM sprite and pushes it to the display
 //   (about 30 ms with DMA). Everything on the face goes through here, so there
 //   is never any flicker. Picks the layout for the current orientation.
-void render(float handDeg, int sec, int hFrom, int hTo, float roll, bool known, const struct tm& t) {
-  if (orient == 2) { renderLandscapeClock(handDeg, sec, hFrom, hTo, roll, known, t); return; }
+void render(bool known, const struct tm& t) {
+  if (orient == 2) { renderLandscapeClock(known, t); return; }
   if (orient == 1) { renderLandscapeWeather(t, known); return; }
   frame.fillScreen(C_BG);
-  if (faceStyle == FACE_ANALOG) {
-    drawRadioIcons(false);
-    drawAnalogFace(160, 124, 104, t, known);
-  } else if (faceStyle == FACE_DIGITAL) {
-    drawRadioIcons(true);                // Wi-Fi, BT, Nest, bell: all in the top row
-    drawDigitalFace(false, t, known);
-    drawFaceBell();
-  } else {
-    drawFan();
-    drawSeconds(known ? sec : -1);
-    drawRadioIcons(false);
-    drawHand(handDeg);
-    drawHourWindow(hFrom, hTo, roll, known);
-  }
-  if (faceStyle != FACE_DIGITAL) drawDate(t, known);   // (digital shows its own date)
+  drawRadioIcons();                  // Wi-Fi, BT, Nest, bell: all in the top row
+  drawDigitalFace(false, t, known);
+  drawFaceBell();
   drawTopIcons();
   drawPanel();
   if (!holdPush) frame.pushSprite(0, 0);
@@ -2489,7 +2194,7 @@ void drawFields(int yc, int h, int m, uint16_t c) {
   snprintf(b, sizeof(b), "%02d", m); frame.drawString(b, 170, yc);
 }
 
-// renderSettings(): The Clock settings page: FACE, TIME panel (arrows, SET, Wi-Fi SYNC)
+// renderSettings(): The Clock settings page: TIME panel (arrows, SET, Wi-Fi SYNC)
 //   and ALARM panel (arrows, ON/OFF, volume, tappable sound name).
 void renderSettings() {
   frame.fillScreen(C_BG);
@@ -2498,17 +2203,6 @@ void renderSettings() {
   frame.setTextColor(TFT_WHITE);
   frame.setTextDatum(middle_center);
   frame.drawString("Clock", 160, 30);
-  {                                      // FACE: tap for the next clock face (two-line label)
-    const Btn* b = findBtn(SBTNS, NSB, B_FACE);
-    frame.fillRoundRect(b->x, b->y, b->w, b->h, 10, 0x4208);
-    frame.setTextDatum(middle_center);
-    frame.setFont(&fonts::DejaVu12);
-    frame.setTextColor(C_LABEL);
-    frame.drawString("FACE", b->x + b->w / 2, b->y + 12);
-    frame.setFont(&fonts::DejaVu18);
-    frame.setTextColor(C_HOUR);
-    frame.drawString(FACE_NAMES[faceStyle], b->x + b->w / 2, b->y + 31);
-  }
 
   frame.drawRoundRect(10, 60, 300, 190, 12, C_WINRIM);
   frame.setFont(&fonts::DejaVu18);
@@ -4387,7 +4081,7 @@ void endChime() {
 //   played out (20 s at most), and plays the volume preview.
 void chimeService() {
   struct tm t;
-  if (chimeOn && !demoActive && nowLocal(t) && t.tm_min == 0 && t.tm_sec < 30) {
+  if (chimeOn && nowLocal(t) && t.tm_min == 0 && t.tm_sec < 30) {
     long key = t.tm_yday * 24L + t.tm_hour;
     if (key != lastChimeKey) {
       lastChimeKey = key;
@@ -4972,10 +4666,6 @@ void pressSettings(int id) {
       volChangedAt = millis();           // three beeps once you stop tapping
       break;
     case B_SOUND: pressedBtn = B_NONE; openSoundPicker(false); return;
-    case B_FACE:                         // next clock face
-      faceStyle = (faceStyle + 1) % N_FACES;
-      prefs.putInt("face", faceStyle);
-      break;
     case B_BACK: saveAlarm(); pressedBtn = B_NONE; openSettings(); return;
   }
   renderSettings();
@@ -5038,45 +4728,23 @@ void pressNest(int id) {
 // ============================================================================
 // THE CLOCK
 // ----------------------------------------------------------------------------
-// Turns the current time into a frame: hand angle, seconds, hour digits,
-// and the hour-change animation.
+// Redraws the face once a second.
 // ============================================================================
-float handDegFor(const struct tm& t) { return minuteToDeg(t.tm_min + t.tm_sec / 60.0f); }
 
-// hourChange(): The top-of-the-hour animation: the hand flies back from 60 to 00 (ease-out),
-//   then the hour digits roll (smoothstep). About 32 frames.
-void hourChange(const struct tm& t, int oldHour) {
-  float from = minuteToDeg(60), to = minuteToDeg(0);
-  for (int f = 1; f <= 18; f++) {
-    float u = f / 18.0f;
-    float e = 1 - (1 - u) * (1 - u) * (1 - u);
-    render(from + (to - from) * e, -1, oldHour, oldHour, 0, true, t);
-  }
-  for (int f = 1; f <= 14; f++) {
-    float u = f / 14.0f;
-    float e = u * u * (3 - 2 * u);
-    render(to, -1, oldHour, t.tm_hour, e, true, t);
-  }
-}
-
-// updateClock(): Redraws the face when the second changes (or when forced). Detects the hour
-//   change and plays its animation first. Does nothing while a settings page
-//   owns the screen.
+// updateClock(): Redraws the face when the second changes (or when forced). Does nothing
+//   while a settings page owns the screen.
 void updateClock(bool force) {
   if (screen != SCREEN_FACE) return;     // settings pages own the screen
   struct tm t = {};
   bool known = nowLocal(t);
   if (!known) {
-    if (force || shownSec != -2) { render(minuteToDeg(0), -1, 0, 0, 0, false, t); shownSec = -2; }
+    if (force || shownSec != -2) { render(false, t); shownSec = -2; }
     return;
   }
   if (!force && t.tm_sec == shownSec) return;
-  if (shownHour >= 0 && t.tm_hour != shownHour && t.tm_min == 0 && !force && faceStyle == FACE_JUMP)
-    hourChange(t, shownHour);           // (the fly-back + roll animation is the jump face's)
   shownHour = t.tm_hour;
   shownSec = t.tm_sec;
-  shownHand = handDegFor(t);
-  render(shownHand, t.tm_sec, t.tm_hour, t.tm_hour, 0, true, t);
+  render(true, t);
 }
 
 // ============================================================================
@@ -5130,7 +4798,6 @@ void applyOrientation(int o) {
   bool land = isSideways();
   W = land ? 480 : 320;
   H = land ? 320 : 480;
-  setClockGeometry(o == 2);
   // picture direction: left turn = rotation 1, right = 3, upside down = 2
   lcd.setRotation(o == 0 ? 0 : o == 3 ? 2 : (turnedLeft() ? 1 : 3));
   frame.deleteSprite();
@@ -5643,17 +5310,6 @@ void handleCommand(String in) {
     }
     Out.printf("Charge current %d mA (chip reports %d mA), charge to %.2f V\n", chargeMa, chargeReadMa(),
                chargeReadMv() / 1000.0);
-  } else if (lower == "face" || lower.startsWith("face ")) {
-    String a = lower.substring(4);
-    a.trim();
-    int f = -1;
-    for (int i = 0; i < N_FACES; i++) { String n = FACE_NAMES[i]; n.toLowerCase(); if (a == n) f = i; }
-    if (a.length() == 0) f = (faceStyle + 1) % N_FACES;
-    if (f < 0) { Out.println("face jump | analog | digital"); return; }
-    faceStyle = f;
-    prefs.putInt("face", faceStyle);
-    Out.printf("Clock face: %s\n", FACE_NAMES[faceStyle]);
-    updateClock(true);
   } else if (lower.startsWith("bl")) {
     blPct = constrain((lower.substring(2).toInt() + 5) / 10 * 10, 10, 100);
     prefs.putInt("blPct", blPct);
@@ -5687,15 +5343,8 @@ void handleCommand(String in) {
                inQuietHours() ? " (quiet now)" : "");
     if (screen == SCREEN_SOUND) renderSoundPage();
     updateClock(true);
-  } else if (lower == "demo") {
-    struct tm t;
-    if (!nowLocal(t)) { Out.println("No time yet"); return; }
-    demoOffset = (59 - t.tm_min) * 60L + (55 - t.tm_sec);
-    demoActive = true;
-    demoStart = millis();
-    updateClock(true);
   } else {
-    Out.println("ssid | pass | wifi | bt | sync | status | power | charge | chargev | face | bl <10-100> | alarm HH:MM|on|off|test | snd | chime | demo | city | loc | wx | sd | orient | nest ...");
+    Out.println("ssid | pass | wifi | bt | sync | status | power | charge | chargev | bl <10-100> | alarm HH:MM|on|off|test | snd | chime | voice | mic | city | loc | wx | sd | orient | nest ...");
   }
 }
 
@@ -5757,7 +5406,6 @@ void setup() {
   prefs.begin("clocknest", false);
   wifiSsid    = prefs.getString("ssid", "");
   wifiPass    = prefs.getString("pass", "");
-  faceStyle   = constrain(prefs.getInt("face", FACE_JUMP), 0, N_FACES - 1);
   if (prefs.isKey("blPct")) blPct = prefs.getInt("blPct", 80);
   else if (prefs.isKey("bl")) blPct = (prefs.getInt("bl", 204) * 100 / 255 + 5) / 10 * 10;   // old setting
   blPct = constrain(blPct, 10, 100);
@@ -5872,16 +5520,11 @@ void loop() {
     }
   }
 
-  // ---- 3. "demo" command: back to the real time after 8 s
-  if (demoActive && millis() - demoStart >= 8000) {
-    demoActive = false; demoOffset = 0; shownHour = -1;
-    updateClock(true);
-  }
 
   // ---- 4. alarm: ring once when the clock reaches the alarm minute
   //         (lastAlarmKey = day+minute, so it can't ring twice in one minute)
   struct tm now;
-  if (alarmOn && !demoActive && nowLocal(now) && now.tm_hour == alarmH && now.tm_min == alarmM) {
+  if (alarmOn && nowLocal(now) && now.tm_hour == alarmH && now.tm_min == alarmM) {
     long key = now.tm_yday * 1440L + alarmH * 60 + alarmM;
     if (key != lastAlarmKey) { lastAlarmKey = key; ringClockAlarm(false); }
   }
