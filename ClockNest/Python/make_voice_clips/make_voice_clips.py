@@ -3,17 +3,25 @@
 make_voice_clips.py - ClockNest's spoken answers, recorded with macOS `say`.
 
 ClockNest (Waveshare ESP32-S3 3.5") answers "What time is it?" and
-"Is the Nest on?" by stringing short clips together:
-    "It's" + "fourteen" + "twenty-three"
-    "The Nest is on" + "heating to" + "sixty-eight" + "degrees"
+"Is the Nest on?" out loud. Whole sentences sound natural, so they are
+recorded whole:
+    voice/time/t1423.wav          "It's fourteen twenty-three."   (all 1440 minutes)
+    voice/nest/heating_to_68.wav  "The Nest is on, heating to sixty-eight degrees."
+    voice/nest/heat_set_21_5.wav  "... heat mode, set to twenty-one point five degrees."
+plus single words (voice/*.wav) that ClockNest joins when no sentence fits
+(e.g. Auto mode: "between 68 and 75 degrees").
 The ESP32's own speech engine only speaks Chinese, so the English clips are
-made here once, on a Mac, and copied to the SD card's /voice folder.
+made here once, on a Mac, and copied to the SD card's /voice folder
+(about 1,800 files, ~150 MB; a card reader is quicker than USB DRIVE).
 
 Run (on the Mac):
     python3 make_voice_clips.py                  # voice Daniel (British male), into ./voice
-    python3 make_voice_clips.py -v Samantha      # another voice
+    python3 make_voice_clips.py -v "Jamie (Premium)"   # a better voice (download it first:
+                                                 #  System Settings > Accessibility > Spoken
+                                                 #  Content > System voice > Manage Voices)
+    python3 make_voice_clips.py --words-only     # just the ~116 single words (quick)
     python3 make_voice_clips.py -o /Volumes/SD   # straight onto the card (makes /voice there)
-    say -v '?'                                   # list the voices on this Mac
+    say -v '?' | grep en_GB                      # British voices on this Mac
 
 Output: WAV, 16-bit mono, 24 kHz (ClockNest doubles it to 48 kHz).
 Then copy the voice folder to the root of the SD card (Settings > SD Card >
@@ -66,21 +74,61 @@ PHRASES = {
 }
 
 
+def time_text(h, m):
+    """24-hour, British style: oh nine oh five / fourteen hundred / zero twenty."""
+    hs = ("oh " + ONES[h]) if 1 <= h <= 9 else words(h)
+    ms = "hundred" if m == 0 else (("oh " + ONES[m]) if m <= 9 else words(m))
+    return "It's %s %s." % (hs, ms)
+
+
+def temp_text(v):
+    """68 -> sixty-eight; 21.5 -> twenty-one point five."""
+    w, half = int(v), (v - int(v)) >= 0.5
+    return words(w) + (" point five" if half else "")
+
+
+def temp_name(v):
+    w, half = int(v), (v - int(v)) >= 0.5
+    return "%d_5" % w if half else "%d" % w
+
+
+def sentences():
+    """name (with subfolder) -> sentence."""
+    out = {}
+    for h in range(24):
+        for m in range(60):
+            out["time/t%02d%02d" % (h, m)] = time_text(h, m)
+    temps = list(range(45, 91))                               # Fahrenheit: whole degrees
+    temps += [x / 2 for x in range(14, 65)]                   # Celsius 7-32, halves
+    kinds = {"heating_to": "heating to", "cooling_to": "cooling to",
+             "heat_set": "heat mode, set to", "cool_set": "cool mode, set to"}
+    for k, say in kinds.items():
+        for t in temps:
+            out["nest/%s_%s" % (k, temp_name(t))] = "The Nest is on, %s %s degrees." % (say, temp_text(t))
+    out["nest/off"] = "The Nest is off."
+    out["nest/off_eco"] = "The Nest is off. It's in eco mode."
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description="Record ClockNest's voice clips with macOS say.")
     ap.add_argument("-v", "--voice", default="Daniel", help="macOS voice (default Daniel, British male)")
     ap.add_argument("-o", "--out", default=".", help="folder to put the 'voice' folder in (default: here)")
     ap.add_argument("-r", "--rate", type=int, default=0, help="speaking rate, words per minute (default: the voice's own)")
+    ap.add_argument("--words-only", action="store_true", help="only the single-word clips (no sentences)")
     a = ap.parse_args()
 
     if sys.platform != "darwin":
         sys.exit("This needs a Mac (it uses the 'say' command).")
     out = os.path.join(a.out, "voice")
-    os.makedirs(out, exist_ok=True)
+    for sub in ("", "time", "nest"):
+        os.makedirs(os.path.join(out, sub), exist_ok=True)
 
     clips = dict(PHRASES)
     for n in range(100):
         clips["n%02d" % n] = words(n)
+    if not a.words_only:
+        clips.update(sentences())
 
     for i, (name, text) in enumerate(sorted(clips.items()), 1):
         path = os.path.join(out, name + ".wav")
@@ -89,7 +137,7 @@ def main():
             cmd += ["-r", str(a.rate)]
         cmd.append(text)
         subprocess.run(cmd, check=True)
-        print("\r%3d / %d  %-14s %s" % (i, len(clips), name, text) + " " * 20, end="", flush=True)
+        print("\r%4d / %d  %-22s %s" % (i, len(clips), name, text) + " " * 20, end="", flush=True)
     print("\nDone: %d clips in %s - copy the 'voice' folder to the SD card's root." % (len(clips), out))
 
 
