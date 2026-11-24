@@ -112,6 +112,9 @@
     sync                              NTP time sync now
     status                            version, time, Wi-Fi, sync, RTC, battery, Nest
     version                           firmware version
+    mic | mic rec | mic play          mic test: 5 s level meter / record 4 s to
+                                      /mic_test.wav + play back / play again
+    mic gain [0-10]                   mic gain, 0-30 dB in 3 dB steps (default 10)
     bl <10-100>                       battery brightness % (time is always 24-hour)
     face [jump|analog|digital]        clock face (no word = next face)
     alarm HH:MM | on | off | test     alarm;  snd = alarm sound status
@@ -183,7 +186,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.1.0"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.2.0"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -466,6 +469,7 @@ unsigned long alarmStartMs = 0, alarmLimitMs = 15000;
 long lastAlarmKey = -1;
 // hourly chime (Settings > Sound) - see the CHIME section
 bool chimeOn = true;                     // "chOn"
+int  micGain = 10;                       // "micGain": mic analogue gain 0-10 = 0-30 dB (3 dB steps)
 int  chimeVol = 50;                      // "chVol", %, 5% steps (the alarm has its own)
 String chimeFile;                        // "chSnd": a file on the SD card ("" = built-in bell)
 bool quietOn = true;                     // "chQt"
@@ -668,6 +672,10 @@ bool codecInit(int volume) {
   i2cWrite(CODEC_ADDR, 0x1C, 0x6A);
   i2cWrite(CODEC_ADDR, 0x37, 0x08);
   i2cWrite(CODEC_ADDR, 0x32, volume * 256 / 100 - 1);       // DAC volume
+  // microphone side (ADC): mic on MIC1P/N, analogue gain set by micSetGain(),
+  // no extra digital gain, ADC volume 0 dB
+  i2cWrite(CODEC_ADDR, 0x16, 0x00);
+  i2cWrite(CODEC_ADDR, 0x17, 0xBF);
   return true;
 }
 
@@ -706,6 +714,11 @@ const int BELL_LEN = SAMPLE_RATE * 26 / 10;
 int16_t* bellPcm = nullptr;
 volatile bool chimeBell = false;         // the beep task is playing the bell (set by startChime)
 volatile bool chimeMusic = false;        // the audio library is playing chimeFile
+// microphone test (commands "mic ..."): a recording in PSRAM, played back by the beep task
+int16_t* micRec = nullptr;               // stereo 48 kHz, MIC_REC_S seconds
+const int MIC_REC_S = 4;
+volatile int micRecLen = 0;              // frames recorded
+volatile bool micPlaying = false;        // the beep task is playing micRec
 
 void makeBell() {
   float* acc = (float*)ps_malloc(BELL_LEN * sizeof(float));
@@ -760,6 +773,14 @@ void playBell() {
 void beepTask(void*) {
   for (;;) {
     if (chimeBell && !alarmRinging) { playBell(); continue; }
+    if (micPlaying && !alarmRinging) {      // mic test playback
+      const int N = SAMPLE_RATE / 100;    // 10 ms of stereo frames
+      for (int i = 0; i + N <= micRecLen && micPlaying && !alarmRinging; i += N)
+        i2s.write((const uint8_t*)(micRec + 2 * i), N * 4);
+      for (int i = 0; i < 4; i++) i2s.write((const uint8_t*)silenceBuf, sizeof(silenceBuf));
+      micPlaying = false;                 // done: micService() switches the amp off
+      continue;
+    }
     if (previewBeeps > 0 && !alarmRinging) {  // volume preview: beep beep beep
       for (int b = 0; b < 3; b++) {
         for (int i = 0; i < 12; i++) i2s.write((const uint8_t*)toneBuf, sizeof(toneBuf));      // 120 ms
@@ -777,6 +798,8 @@ void beepTask(void*) {
   }
 }
 
+void micSetGain(int g);                  // (mic test, defined further down)
+
 // audioInit(): Builds the 2 kHz beep and silence buffers, configures the codec, starts I2S
 //   on the codec pins (BCLK 13, LRCK 15, DOUT 16, DIN 14, MCLK 12) and starts the
 //   beep task. Leaves audioOk false if anything fails (the clock still works).
@@ -793,6 +816,7 @@ void audioInit() {
     return;
   }
   audioOk = true;
+  micSetGain(micGain);
   xTaskCreatePinnedToCore(beepTask, "beep", 4096, nullptr, 2, nullptr, 0);
 }
 
@@ -5112,6 +5136,137 @@ String masked(const String& s) {         // show only the start of a secret
   return s.substring(0, min((int)s.length(), 6)) + "... (" + String(s.length()) + " chars)";
 }
 
+// ============================================================================
+// MICROPHONE TEST (step 2 of the voice assistant)
+// ----------------------------------------------------------------------------
+// The codec's ADC (onboard mic) comes in on I2S DIN 14 - the same I2S as the
+// speaker, already running both ways at 48 kHz stereo. micTask (core 0) reads
+// it only while a test runs; loop() prints, saves and switches the amp.
+//   mic            5 s level meter (both I2S slots: which one has the mic?)
+//   mic rec        record 4 s, save /mic_test.wav on the SD card, play it back
+//   mic play       play the last recording again
+//   mic gain 0-10  analogue gain, 0-30 dB in 3 dB steps (saved; default 10)
+// ============================================================================
+volatile int micMode = 0;                // 0 idle, 1 meter, 2 recording
+volatile unsigned long micUntil = 0;
+volatile float micDbL = -99, micDbR = -99, micPkL = -99, micPkR = -99;
+volatile int micSeq = 0;                 // bumps with each new meter reading
+bool micAmp = false;                     // amp switched on for playback
+
+// micSetGain(): Analogue mic gain (ES8311 reg 0x14: MIC1P/N in, PGA 0-10 = 0-30 dB).
+void micSetGain(int g) { i2cWrite(CODEC_ADDR, 0x14, 0x10 | (uint8_t)constrain(g, 0, 10)); }
+
+float toDb(float v) { return v < 1 ? -96.0f : 20.0f * log10f(v / 32768.0f); }
+
+// micTask(): Reads the I2S input while a test runs: 200 ms meter readings, or the recording.
+void micTask(void*) {
+  static int16_t buf[SAMPLE_RATE / 100 * 2];            // 10 ms stereo
+  for (;;) {
+    if (!micMode) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
+    for (int i = 0; i < 10; i++) i2s.readBytes((char*)buf, sizeof(buf));   // drop 100 ms of old data
+    int mode = micMode, frames = 0;
+    double sL = 0, sR = 0; int pL = 0, pR = 0;
+    if (mode == 2) micRecLen = 0;
+    while (micMode == mode && (long)(millis() - micUntil) < 0) {
+      size_t got = i2s.readBytes((char*)buf, sizeof(buf));
+      int n = got / 4;
+      if (mode == 2) {
+        int room = SAMPLE_RATE * MIC_REC_S - micRecLen;
+        if (n > room) n = room;
+        memcpy(micRec + 2 * micRecLen, buf, n * 4);
+        micRecLen += n;
+        if (micRecLen >= SAMPLE_RATE * MIC_REC_S) break;
+      }
+      for (int i = 0; i < n; i++) {
+        int l = buf[2 * i], r = buf[2 * i + 1];
+        sL += (double)l * l; sR += (double)r * r;
+        pL = max(pL, abs(l)); pR = max(pR, abs(r));
+      }
+      frames += n;
+      if (frames >= SAMPLE_RATE / 5) {                    // every 200 ms
+        micDbL = toDb(sqrt(sL / frames)); micDbR = toDb(sqrt(sR / frames));
+        micPkL = toDb(pL); micPkR = toDb(pR);
+        micSeq++;
+        frames = 0; sL = sR = 0; pL = pR = 0;
+      }
+    }
+    micMode = 0;
+  }
+}
+
+// micBar(): "-42 dB [######      ]" for the meter lines (-72 .. 0 dB).
+String micBar(float db) {
+  char b[48];
+  int n = constrain((int)((db + 72) / 4), 0, 18);
+  char bar[19]; for (int i = 0; i < 18; i++) bar[i] = i < n ? '#' : ' '; bar[18] = 0;
+  snprintf(b, sizeof(b), "%4d dB [%s]", (int)lroundf(db), bar);
+  return String(b);
+}
+
+// micSaveWav(): Writes the recording to /mic_test.wav (48 kHz, 16-bit, stereo).
+bool micSaveWav() {
+  if (sdMount(false) != ESP_OK) return false;
+  FILE* f = fopen(sdFull("/mic_test.wav").c_str(), "wb");
+  if (!f) return false;
+  uint32_t data = micRecLen * 4, rate = SAMPLE_RATE, bps = SAMPLE_RATE * 4;
+  uint8_t h[44] = { 'R','I','F','F', 0,0,0,0, 'W','A','V','E', 'f','m','t',' ', 16,0,0,0, 1,0, 2,0,
+                    0,0,0,0, 0,0,0,0, 4,0, 16,0, 'd','a','t','a', 0,0,0,0 };
+  uint32_t riff = data + 36;
+  memcpy(h + 4, &riff, 4); memcpy(h + 24, &rate, 4); memcpy(h + 28, &bps, 4); memcpy(h + 40, &data, 4);
+  bool ok = fwrite(h, 1, 44, f) == 44 && fwrite(micRec, 1, data, f) == data;
+  fclose(f);
+  return ok;
+}
+
+// micPlay(): Plays the recording through the speaker at the chime volume.
+void micPlay() {
+  if (!micRecLen || alarmRinging || chimeActive) { Out.println("Mic: nothing to play (or the alarm/chime is busy)"); return; }
+  setAlarmVolume(max(chimeVol, 40));
+  ampOn(true);
+  micAmp = true;
+  micPlaying = true;
+  Out.println("Mic: playing back");
+}
+
+// micStart(): Starts a meter (mode 1) or a recording (mode 2).
+void micStart(int mode) {
+  if (!audioOk) { Out.println("Mic: audio not running"); return; }
+  static bool taskUp = false;
+  if (!taskUp) { xTaskCreatePinnedToCore(micTask, "mic", 4096, nullptr, 2, nullptr, 0); taskUp = true; }
+  if (mode == 2 && !micRec) micRec = (int16_t*)ps_malloc(SAMPLE_RATE * MIC_REC_S * 4);
+  if (mode == 2 && !micRec) { Out.println("Mic: no memory for the recording"); return; }
+  micUntil = millis() + (mode == 1 ? 5000 : MIC_REC_S * 1000 + 300);
+  micMode = mode;
+  Out.println(mode == 1 ? "Mic: level for 5 s - talk, clap, then stay quiet.   left slot | right slot"
+                        : "Mic: recording 4 s - talk now...");
+}
+
+// micService(): Called every loop(): prints meter lines, finishes a recording
+//   (save + play back) and switches the amp off after playback.
+void micService() {
+  static int seen = 0, lastMode = 0;
+  if (micSeq != seen) {
+    seen = micSeq;
+    if (micMode == 1) Out.printf("L %s  pk %4d | R %s  pk %4d\n", micBar(micDbL).c_str(), (int)lroundf(micPkL),
+                                 micBar(micDbR).c_str(), (int)lroundf(micPkR));
+  }
+  if (lastMode == 2 && micMode == 0) {
+    Out.printf("Mic: recorded %.1f s, last level L %d dB / R %d dB\n", micRecLen / (float)SAMPLE_RATE,
+               (int)lroundf(micDbL), (int)lroundf(micDbR));
+    Out.println(micSaveWav() ? "Mic: saved /mic_test.wav on the SD card" : "Mic: not saved (no SD card?)");
+    micPlay();
+  }
+  if (lastMode == 1 && micMode == 0) Out.println("Mic: meter done");
+  lastMode = micMode;
+  if (micAmp && !micPlaying) {
+    micAmp = false;
+    delay(30);
+    if (!alarmRinging && !chimeActive) ampOn(false);
+    setAlarmVolume(alarmVol);
+    Out.println("Mic: playback done");
+  }
+}
+
 // handleCommand(): Runs one text command from the Serial Monitor or a paired phone. Replies go
 //   through 'Out', which copies them to both. Secrets are stored but never echoed.
 void handleCommand(String in) {
@@ -5252,6 +5407,16 @@ void handleCommand(String in) {
                (unsigned long)statWakeNest);
     if (batPresent) Out.printf("Battery %d%%, %.2f V, %s\n", batPct, batMv / 1000.0,
                                batCharging ? "charging" : usbIn ? "on USB" : "on battery");
+  } else if (lower == "mic") {
+    micStart(1);
+  } else if (lower == "mic rec") {
+    micStart(2);
+  } else if (lower == "mic play") {
+    micPlay();
+  } else if (lower.startsWith("mic gain")) {
+    String v = in.substring(8); v.trim();
+    if (v.length()) { micGain = constrain(v.toInt(), 0, 10); prefs.putInt("micGain", micGain); micSetGain(micGain); }
+    Out.printf("Mic gain %d (%d dB)\n", micGain, micGain * 3);
   } else if (lower == "version") {
     Out.printf("ClockNest %s\n", CLOCKNEST_VERSION);
   } else if (lower == "status") {
@@ -5394,6 +5559,7 @@ void setup() {
   alarmVol    = constrain(prefs.getInt("alVol", 80), 0, 100);
   chimeOn     = prefs.getBool("chOn", true);
   chimeVol    = constrain(prefs.getInt("chVol", 50), 0, 100);
+  micGain     = constrain(prefs.getInt("micGain", 10), 0, 10);
   chimeFile   = prefs.getString("chSnd", "");
   quietOn     = prefs.getBool("chQt", true);
   quietFrom   = constrain(prefs.getInt("chQF", 22), 0, 23);
@@ -5502,6 +5668,7 @@ void loop() {
   }
   if (alarmRinging && millis() - alarmStartMs >= alarmLimitMs) stopAlarm();
   musicService();                        // keep the alarm (or chime) music fed
+  micService();                          // mic test: meter lines, save + play back
   chimeService();                        // hourly chime, Sound page TEST / volume preview
   // volume changed on the Clock page: three beeps 0.4 s after the last tap
   if (volChangedAt && millis() - volChangedAt > 400 && !alarmRinging && audioOk) {
