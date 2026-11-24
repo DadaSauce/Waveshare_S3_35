@@ -192,7 +192,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.3.4"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.3.5"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -214,7 +214,8 @@
 #include <vector>
 #include <NimBLEDevice.h>
 #include "Audio.h"                       // ESP32-audioI2S: MP3/AAC/FLAC/WAV decoder
-#include "ESP_SR.h"                      // Espressif speech recognition: "Hi ESP" + commands
+#include "cn_sr.h"                       // speech recognition ("Hi ESP" + commands): own copy of
+                                         // the core's ESP_SR glue that keeps its memory in PSRAM
 #include "mbedtls/platform.h"            // to put HTTPS (TLS) memory in PSRAM
 #include "esp_core_dump.h"               // read the last crash back at start-up
 #include "vfs_api.h"
@@ -5309,7 +5310,7 @@ void micService() {
 // VOICE: "HI ESP" WAKE WORD + TWO QUESTIONS (steps 3-4 of the voice assistant)
 // ----------------------------------------------------------------------------
 // Espressif's speech recognition (ESP-SR, models in the "model" partition -
-// needs Partition Scheme "ESP SR 16M"): WakeNet listens for "Hi ESP"; after it,
+// Partition Scheme "Custom" + partitions.csv; model written once with esptool): WakeNet listens for "Hi ESP"; after it,
 // MultiNet listens ~6 s for one of the commands below. It wants 16 kHz, so
 // srFill() reads our 48 kHz I2S input and keeps every third sample (averaging
 // the three). Never listens while asleep. For now the result only goes to
@@ -5319,7 +5320,7 @@ void micService() {
 // Needs ESP32 core 3.3.x (commands are plain text; one mic channel, "M").
 // ============================================================================
 enum { VC_TIME, VC_NEST };
-static const sr_cmd_t VOICE_CMDS[] = {
+static const cn_sr_cmd_t VOICE_CMDS[] = {
   { VC_TIME, "what time is it" },
   { VC_TIME, "what is the time" },
   { VC_TIME, "tell me the time" },
@@ -5361,12 +5362,12 @@ esp_err_t srFill(void*, void* out, size_t len, size_t* bytesRead, uint32_t) {
 }
 
 // srEvent(): ESP-SR's handler task. Only notes what happened; loop() acts on it.
-void srEvent(void*, sr_event_t ev, int cmd, int phrase) {
+void srEvent(void*, cn_sr_event_t ev, int cmd, int phrase) {
   switch (ev) {
-    case SR_EVENT_WAKEWORD: voiceEvent = 0; sr_set_mode(SR_MODE_COMMAND); break;   // now listen for a question
-    case SR_EVENT_WAKEWORD_CHANNEL: break;                // (one mic: not sent)
-    case SR_EVENT_COMMAND: voiceCmd = cmd; voicePhrase = phrase; voiceEvent = 1; sr_set_mode(SR_MODE_WAKEWORD); break;
-    case SR_EVENT_TIMEOUT: voiceEvent = 2; sr_set_mode(SR_MODE_WAKEWORD); break;
+    case CN_SR_EVENT_WAKEWORD: voiceEvent = 0; cn_sr_set_mode(CN_SR_MODE_COMMAND); break;   // now listen for a question
+    case CN_SR_EVENT_WAKEWORD_CHANNEL: break;             // (one mic: not sent)
+    case CN_SR_EVENT_COMMAND: voiceCmd = cmd; voicePhrase = phrase; voiceEvent = 1; cn_sr_set_mode(CN_SR_MODE_WAKEWORD); break;
+    case CN_SR_EVENT_TIMEOUT: voiceEvent = 2; cn_sr_set_mode(CN_SR_MODE_WAKEWORD); break;
     default: break;
   }
 }
@@ -5381,7 +5382,7 @@ void voiceStart() {
   // Wi-Fi power saving off while voice runs: with it on, the radio's wake-up
   // (PHY PLL timer) crashed the Wi-Fi task once voice was running
   WiFi.setSleep(false);
-  esp_err_t e = sr_start(srFill, nullptr, SR_CHANNELS_MONO, SR_MODE_WAKEWORD, "M",
+  esp_err_t e = cn_sr_start(srFill, nullptr, CN_SR_MODE_WAKEWORD,
                          VOICE_CMDS, N_VOICE_CMDS, srEvent, nullptr);
   srRunning = (e == ESP_OK);
   srPaused = false;
@@ -5391,8 +5392,8 @@ void voiceStart() {
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }
-void voicePause()  { if (srRunning && !srPaused) { sr_pause(); srPaused = true; } }
-void voiceResume() { if (srRunning && srPaused) { sr_resume(); srPaused = false; } }
+void voicePause()  { if (srRunning && !srPaused) { cn_sr_pause(); srPaused = true; } }
+void voiceResume() { if (srRunning && srPaused) { cn_sr_resume(); srPaused = false; } }
 
 // voiceService(): Called every loop(): beep on "Hi ESP", print the question heard.
 void voiceService() {
