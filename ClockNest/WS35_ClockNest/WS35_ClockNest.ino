@@ -191,7 +191,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.3.0"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.3.1"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -5359,18 +5359,27 @@ void srEvent(void*, sr_event_t ev, int cmd, int phrase) {
 // voiceStart() / voicePause() / voiceResume(): start ESP-SR once; pause while asleep.
 void voiceStart() {
   if (srRunning || !voiceOn || !audioOk) return;
+  Serial.printf("Voice: starting (internal RAM free %u, biggest block %u, PSRAM free %u)\n",
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+  Serial.flush();
   esp_err_t e = sr_start(srFill, nullptr, SR_CHANNELS_MONO, SR_MODE_WAKEWORD, "M",
                          VOICE_CMDS, N_VOICE_CMDS, srEvent, nullptr);
   srRunning = (e == ESP_OK);
   srPaused = false;
   Serial.println(srRunning ? "Voice: listening for \"Hi ESP\""
-                           : "Voice: could not start (Partition Scheme must be \"ESP SR 16M\")");
+                           : "Voice: could not start (Partition Scheme \"Custom\" + the voice model written?)");
+  Serial.printf("Voice: internal RAM free %u, biggest block %u, PSRAM free %u\n",
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }
 void voicePause()  { if (srRunning && !srPaused) { sr_pause(); srPaused = true; } }
 void voiceResume() { if (srRunning && srPaused) { sr_resume(); srPaused = false; } }
 
 // voiceService(): Called every loop(): beep on "Hi ESP", print the question heard.
 void voiceService() {
+  static bool started = false;
+  if (!started && millis() > 10000 && !sleeping) { started = true; voiceStart(); }
   int ev = voiceEvent;
   if (ev >= 0) {
     voiceEvent = -1;
@@ -5683,6 +5692,13 @@ void setup() {
   unsigned long t0 = millis();
   while (!Serial && millis() - t0 < 1500);
   Serial.printf("\nClockNest %s\n", CLOCKNEST_VERSION);
+  {
+    static const char* RR[] = { "unknown", "power-on", "external pin", "software", "PANIC (crash)",
+                                "interrupt watchdog", "task watchdog", "other watchdog", "deep sleep",
+                                "brownout (power dip)", "SDIO", "USB", "JTAG", "eFuse", "power glitch", "CPU lock-up" };
+    int r = (int)esp_reset_reason();
+    Serial.printf("Last reset: %s\n", (r >= 0 && r < 16) ? RR[r] : "?");
+  }
 
   nestLock = xSemaphoreCreateMutex();
   prefs.begin("clocknest", false);
@@ -5750,7 +5766,8 @@ void setup() {
   }
 
   audioInit();
-  voiceStart();                          // "Hi ESP" (needs the ESP SR 16M partition scheme)
+  // voice starts from loop() 10 s after power-up (after Wi-Fi), so 'voice off' can
+  // still be typed if it ever causes trouble
   cardFs.setMount(SD_BASE);
   if (audioOk) setAlarmVolume(alarmVol);
 #if HAVE_USB_DRIVE
