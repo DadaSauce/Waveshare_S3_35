@@ -24,6 +24,10 @@
                target with up / down (sent 1.5 s after the last tap), modes
                HEAT, COOL, AUTO, OFF, ECO, in the thermostat's own unit.
 
+  VOICE: say "Hi ESP" (beep) - a blue LISTENING card shows for up to 6 s -
+  then ask "What time is it?" or "Is the Nest on?": the answer card shows
+  for 6 s (a tap closes it). Never listens while asleep.
+
   TURN IT (motion sensor)
     upright / upside down   the face above (picture turned to read correctly)
     turned 90 deg left      the digital clock alone, large, with Wi-Fi, BT,
@@ -176,7 +180,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.3.6"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.4.0"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -4733,8 +4737,10 @@ void pressNest(int id) {
 
 // updateClock(): Redraws the face when the second changes (or when forced). Does nothing
 //   while a settings page owns the screen.
+bool voiceCardOn();
 void updateClock(bool force) {
   if (screen != SCREEN_FACE) return;     // settings pages own the screen
+  if (voiceCardOn()) return;             // a voice card owns the screen (voiceService draws it)
   struct tm t = {};
   bool known = nowLocal(t);
   if (!known) {
@@ -5062,7 +5068,157 @@ void voiceStart() {
 void voicePause()  { if (srRunning && !srPaused) { cn_sr_pause(); srPaused = true; } }
 void voiceResume() { if (srRunning && srPaused) { cn_sr_resume(); srPaused = false; } }
 
-// voiceService(): Called every loop(): beep on "Hi ESP", print the question heard.
+// ---- voice cards: LISTENING after "Hi ESP", then the answer (approved mockup) ----
+// Same layout as the Nest notice (ring + icon, title, two lines, a bar counting
+// down); the time answer has its own: "IT'S", the big time, weekday, date.
+enum { VCARD_NONE, VCARD_LISTEN, VCARD_TIME, VCARD_NEST };
+int voiceCard = VCARD_NONE;
+unsigned long voiceCardStart = 0, voiceCardMs = 0;
+const unsigned long VCARD_LISTEN_MS = 6000, VCARD_ANSWER_MS = 6000;
+bool voiceCardOn() { return voiceCard != VCARD_NONE; }
+
+// voiceCardShow(): Puts a card on screen (settings close first).
+void voiceCardShow(int kind, unsigned long ms) {
+  if (alarmRinging) return;
+  if (screen != SCREEN_FACE) closeSettings();
+  voiceCard = kind;
+  voiceCardStart = millis();
+  voiceCardMs = ms;
+  lastTouchMs = millis();                // (no sleeping in the middle of it)
+  renderVoiceCard();
+}
+
+// voiceCardEnd(): Back to the clock.
+void voiceCardEnd() {
+  if (!voiceCard) return;
+  voiceCard = VCARD_NONE;
+  shownHour = -1;
+  updateClock(true);
+}
+
+// drawMicGlyph(): A microphone (capsule, cradle, stand), about 56 x 80 at sc 1.
+void drawMicGlyph(int cx, int cy, float sc, uint16_t c) {
+  auto S = [sc](float v) { return (int)lroundf(v * sc); };
+  frame.fillRoundRect(cx - S(14), cy - S(40), S(28), S(48), S(14), c);                // capsule
+  for (int k = 0; k < S(5); k++) frame.drawArc(cx, cy - S(4), S(28) - k, S(28) - k - 1, 0, 180, c);   // cradle
+  frame.fillRect(cx - S(2), cy + S(24), S(5), S(14), c);                              // stand
+  frame.fillRect(cx - S(14), cy + S(36), S(28), S(5), c);                             // foot
+}
+
+// voiceNestText(): The Nest answer: title, colour, icon (as the notice's), two lines.
+void voiceNestText(NestNotice& n) {
+  NestState st;
+  xSemaphoreTake(nestLock, portMAX_DELAY);
+  st = nest;
+  xSemaphoreGive(nestLock);
+  n = NestNotice();
+  n.kind = 0;
+  if (!st.valid) {                       // no reading (yet)
+    strlcpy(n.title, "NEST ?", sizeof(n.title));
+    n.col = C_DIM; n.iconCol = C_DIM; n.icon = 5;
+    strlcpy(n.l2, !nestConfigured() ? "Nest not set up" : (st.error[0] ? st.error : "No reading yet"), sizeof(n.l2));
+    return;
+  }
+  bool f = st.scaleF, eco = !strcmp(st.eco, "MANUAL_ECO");
+  String heat = fmtTemp(st.heatC, f) + "*", cool = fmtTemp(st.coolC, f) + "*";
+  snprintf(n.l3, sizeof(n.l3), "Inside %s*", fmtTemp(st.ambientC, f).c_str());
+  if (eco || !strcmp(st.mode, "OFF") || !st.mode[0]) {
+    strlcpy(n.title, "NEST IS OFF", sizeof(n.title));
+    n.col = 0xFFFF;
+    if (eco) { n.icon = 4; n.iconCol = C_OK; strlcpy(n.l2, "Eco mode", sizeof(n.l2)); }
+    else     { n.icon = 5; n.iconCol = C_DIM; strlcpy(n.l2, "Mode: Off", sizeof(n.l2)); }
+    return;
+  }
+  strlcpy(n.title, "NEST IS ON", sizeof(n.title));
+  bool heating = !strcmp(st.hvac, "HEATING"), cooling = !strcmp(st.hvac, "COOLING");
+  if (!strcmp(st.mode, "HEAT")) {
+    n.col = n.iconCol = C_HEAT; n.icon = 1;
+    snprintf(n.l2, sizeof(n.l2), heating ? "Heating to %s" : "Heat, set to %s", heat.c_str());
+  } else if (!strcmp(st.mode, "COOL")) {
+    n.col = n.iconCol = C_COOL; n.icon = 2;
+    snprintf(n.l2, sizeof(n.l2), cooling ? "Cooling to %s" : "Cool, set to %s", cool.c_str());
+  } else {                               // HEATCOOL (Auto)
+    n.col = 0xFFFF; n.icon = 3;
+    if (heating)      snprintf(n.l2, sizeof(n.l2), "Heating to %s", heat.c_str());
+    else if (cooling) snprintf(n.l2, sizeof(n.l2), "Cooling to %s", cool.c_str());
+    else              snprintf(n.l2, sizeof(n.l2), "Auto, %s-%s", heat.c_str(), cool.c_str());
+  }
+}
+
+// renderVoiceCard(): Draws the card on top of everything (portrait or sideways).
+void renderVoiceCard() {
+  bool side = isSideways();
+  frame.fillScreen(C_BG);
+  struct tm t;
+  bool known = nowLocal(t);
+  char hm[8] = "--:--";
+  if (known) snprintf(hm, sizeof(hm), "%02d:%02d", t.tm_hour, t.tm_min);
+  unsigned long el = millis() - voiceCardStart;
+  unsigned long left = el < voiceCardMs ? voiceCardMs - el : 0;
+  int bx = side ? 60 : 40, by = side ? 290 : 440, bw = side ? 360 : 240;
+
+  if (voiceCard == VCARD_TIME) {         // "IT'S" / big time / weekday + date
+    static const char* DAYS[7] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+    static const char* MON3[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    drawFit("IT'S", W / 2, side ? 62 : 110, W - 24, true, C_DIM, &fonts::DejaVu24, &fonts::DejaVu18, nullptr);
+    frame.loadFont(side ? VLW_TIME_L : VLW_TIME_P);       // the face's big bold digits
+    char hh[4] = "--", mm[4] = ":--";
+    if (known) { snprintf(hh, sizeof(hh), "%02d", t.tm_hour); snprintf(mm, sizeof(mm), ":%02d", t.tm_min); }
+    int w1 = frame.textWidth(hh), w2 = frame.textWidth(mm);
+    int x0 = W / 2 - (w1 + w2) / 2, base = side ? 190 : 236;
+    frame.setTextDatum(baseline_left);
+    frame.setTextColor(C_HOUR);
+    frame.drawString(hh, x0, base);
+    frame.setTextColor(TFT_WHITE);
+    frame.drawString(mm, x0 + w1, base);
+    frame.unloadFont();
+    if (known) {
+      char d[32];
+      if (side) {
+        snprintf(d, sizeof(d), "%s, %s %d", DAYS[t.tm_wday], MON3[t.tm_mon], t.tm_mday);
+        drawFit(d, W / 2, 240, W - 40, true, C_LABEL, &fonts::DejaVu24, &fonts::DejaVu18, &fonts::DejaVu12);
+      } else {
+        drawFit(DAYS[t.tm_wday], W / 2, 300, W - 24, true, C_LABEL, &fonts::DejaVu24, &fonts::DejaVu18, nullptr);
+        snprintf(d, sizeof(d), "%s %d", MON3[t.tm_mon], t.tm_mday);
+        drawFit(d, W / 2, 338, W - 24, true, C_DIM, &fonts::DejaVu24, &fonts::DejaVu18, nullptr);
+      }
+    }
+  } else {                               // LISTENING or the Nest answer: ring layout
+    NestNotice n;
+    if (voiceCard == VCARD_LISTEN) {
+      n.col = n.iconCol = C_DATE;
+      strlcpy(n.title, "LISTENING", sizeof(n.title));
+      strlcpy(n.l2, "What time is it?", sizeof(n.l2));
+      strlcpy(n.l3, "Is the Nest on?", sizeof(n.l3));
+    } else voiceNestText(n);
+    frame.setFont(&fonts::DejaVu24);
+    frame.setTextColor(C_DIM);
+    frame.setTextDatum(side ? middle_right : middle_center);
+    frame.drawString(hm, side ? W - 20 : W / 2, side ? 34 : 40);
+    int cx = side ? 120 : W / 2, cy = side ? 160 : 170, r = side ? 70 : 62;
+    frame.fillArc(cx, cy, r, r - 6, 0, 360, n.icon == 5 ? 0x5ACB : n.iconCol);
+    float sc = side ? 3.2f : 2.8f;
+    switch (voiceCard == VCARD_LISTEN ? 7 : n.icon) {
+      case 1: drawFlameGlyph(cx, cy + 2, sc, n.iconCol); break;
+      case 2: drawSnowGlyph(cx, cy, sc, n.iconCol); break;
+      case 3: drawFlameGlyph(cx - r / 3, cy + 2, sc * 0.6f, C_HEAT); drawSnowGlyph(cx + r / 3, cy, sc * 0.6f, C_COOL); break;
+      case 4: drawFit("ECO", cx, cy, r * 3 / 2, true, n.iconCol, &fonts::DejaVu40, &fonts::DejaVu24, nullptr); break;
+      case 5: drawFit("OFF", cx, cy, r * 3 / 2, true, n.iconCol, &fonts::DejaVu40, &fonts::DejaVu24, nullptr); break;
+      case 7: drawMicGlyph(cx, cy, side ? 0.95f : 0.85f, C_DATE); break;
+    }
+    int tx = side ? 230 : W / 2, maxW = side ? W - 242 : W - 24;
+    int yT = side ? 140 : 290, y2 = side ? 186 : 336, y3 = side ? 222 : 370;
+    drawFit(n.title, tx, yT, maxW, !side, n.col, &fonts::DejaVu40, &fonts::DejaVu24, &fonts::DejaVu18);
+    if (n.l2[0]) drawFit(n.l2, tx, y2, maxW, !side, C_LABEL, &fonts::DejaVu24, &fonts::DejaVu18, &fonts::DejaVu12);
+    if (n.l3[0]) drawFit(n.l3, tx, y3, maxW, !side, C_DIM, &fonts::DejaVu18, &fonts::DejaVu12, nullptr);
+  }
+  frame.fillRect(bx, by, bw, 4, C_PANEL);
+  frame.fillRect(bx, by, (int)(bw * left / (voiceCardMs ? voiceCardMs : 1)), 4, C_DIM);
+  frame.pushSprite(0, 0);
+}
+
+// voiceService(): Called every loop(): beep + LISTENING card on "Hi ESP", the answer
+//   card for the question heard, and the cards' timing.
 void voiceService() {
   static bool started = false;
   if (!started && millis() > 10000 && !sleeping) { started = true; if (crashRun < 3) voiceStart(); }
@@ -5074,6 +5230,7 @@ void voiceService() {
     if (ev == 0) {
       voiceWakes++;
       Serial.println("Voice: \"Hi ESP\" heard - listening for a question");
+      voiceCardShow(VCARD_LISTEN, VCARD_LISTEN_MS);
       if (!alarmRinging && !chimeActive && !micAmp && !previewAmpUntil) {
         setAlarmVolume(max(chimeVol, 30));
         ampOn(true);
@@ -5084,10 +5241,18 @@ void voiceService() {
       voiceCmds++;
       // (only the command is reliable: MultiNet numbers the phrases in its own order)
       Out.printf("Voice: heard a %s question\n", voiceCmd == VC_TIME ? "TIME" : voiceCmd == VC_NEST ? "NEST" : "?");
+      if (voiceCmd == VC_TIME) voiceCardShow(VCARD_TIME, VCARD_ANSWER_MS);
+      else if (voiceCmd == VC_NEST) voiceCardShow(VCARD_NEST, VCARD_ANSWER_MS);
     } else {
       voiceTimeouts++;
       Serial.println("Voice: no question heard (timeout)");
+      voiceCardEnd();
     }
+  }
+  if (voiceCard) {                       // card timing + live redraw (time, Nest, bar)
+    static unsigned long lastCard = 0;
+    if (alarmRinging || sleeping || millis() - voiceCardStart >= voiceCardMs) voiceCardEnd();
+    else if (millis() - lastCard >= 100) { lastCard = millis(); renderVoiceCard(); }
   }
   if (wakeAmpUntil && millis() > wakeAmpUntil && !wakeBeep) {
     wakeAmpUntil = 0;
@@ -5653,6 +5818,11 @@ void loop() {
   }
   if (swallowTouch) {                    // the touch that woke it does nothing else
     if (!tnow) swallowTouch = false;
+    tnow = down = false;
+  }
+  if (voiceCardOn() && down) {           // a tap closes a voice card (and presses nothing)
+    voiceCardEnd();
+    swallowTouch = tnow;
     tnow = down = false;
   }
   // alarm ringing: the backlight flashes too, in step with the bell
