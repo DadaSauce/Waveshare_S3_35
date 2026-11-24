@@ -99,7 +99,9 @@
              v3.3.0: install ESP32-audioI2S-master.zip from the project
              folder with Sketch > Include Library > Add .ZIP Library.
   BOARD:     "ESP32S3 Dev Module", USB CDC On Boot: Enabled, Flash 16MB,
-             PSRAM: OPI PSRAM, Partition: 16M Flash (3MB APP/9.9MB FATFS).
+             PSRAM: OPI PSRAM, Partition: ESP SR 16M (3MB APP/7MB SPIFFS/
+             2.9MB MODEL) - the voice models upload with the sketch.
+             (16M Flash (3MB APP/9.9MB FATFS) still works, without voice.)
              For USB DRIVE mode also: USB Mode: USB-OTG (TinyUSB) and
              Upload Mode: USB-OTG CDC (TinyUSB). Without those it still
              builds; the USB button just explains what to change.
@@ -114,6 +116,7 @@
     version                           firmware version
     mic | mic rec | mic play          mic test: 5 s level meter / record 4 s to
                                       /mic_test.wav + play back / play again
+    voice [on|off]                    "Hi ESP" wake word + questions (status / on / off)
     mic gain [0-10]                   mic gain, 0-30 dB in 3 dB steps (default 10)
     mic boost [0-7]                   extra digital mic gain, 0-42 dB in 6 dB steps (default 5)
     bl <10-100>                       battery brightness % (time is always 24-hour)
@@ -187,7 +190,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.2.1"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.3.0"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -209,6 +212,7 @@
 #include <vector>
 #include <NimBLEDevice.h>
 #include "Audio.h"                       // ESP32-audioI2S: MP3/AAC/FLAC/WAV decoder
+#include "ESP_SR.h"                      // Espressif speech recognition: "Hi ESP" + commands
 #include "vfs_api.h"
 #if ARDUINO_USB_MODE == 0                // USB-OTG (TinyUSB): USB drive mode available
 #include "USB.h"
@@ -460,6 +464,7 @@ int  alarmH = 7, alarmM = 0;
 bool alarmOn = false;
 int  alarmVol = 80;                      // alarm volume, % (Clock page)
 volatile int previewBeeps = 0;           // beeps to play after a volume change
+volatile bool wakeBeep = false;          // one short beep: "Hi ESP" heard
 String alarmFile;                        // alarm sound on the SD card ("" = beep)
 volatile bool alarmMusic = false;        // the alarm is playing alarmFile
 unsigned long savedMsgUntil = 0;
@@ -471,6 +476,7 @@ long lastAlarmKey = -1;
 // hourly chime (Settings > Sound) - see the CHIME section
 bool chimeOn = true;                     // "chOn"
 int  micGain = 10;                       // "micGain": mic analogue gain 0-10 = 0-30 dB (3 dB steps)
+bool voiceOn = true;                     // "voice": listen for "Hi ESP" while awake
 int  micBoost = 5;                       // "micBoost": extra digital gain 0-7 = 0-42 dB (6 dB steps)
 int  chimeVol = 50;                      // "chVol", %, 5% steps (the alarm has its own)
 String chimeFile;                        // "chSnd": a file on the SD card ("" = built-in bell)
@@ -780,6 +786,12 @@ void beepTask(void*) {
         i2s.write((const uint8_t*)(micRec + 2 * i), N * 4);
       for (int i = 0; i < 4; i++) i2s.write((const uint8_t*)silenceBuf, sizeof(silenceBuf));
       micPlaying = false;                 // done: micService() switches the amp off
+      continue;
+    }
+    if (wakeBeep && !alarmRinging) {     // "Hi ESP" heard: one short beep
+      for (int i = 0; i < 8; i++) i2s.write((const uint8_t*)toneBuf, sizeof(toneBuf));         // 80 ms
+      for (int i = 0; i < 4; i++) i2s.write((const uint8_t*)silenceBuf, sizeof(silenceBuf));
+      wakeBeep = false;
       continue;
     }
     if (previewBeeps > 0 && !alarmRinging) {  // volume preview: beep beep beep
@@ -4533,6 +4545,9 @@ void fadeBacklight(int from, int to, int ms) {
 
 void updateClock(bool force);
 
+void voicePause();                       // (voice, defined further down)
+void voiceResume();
+
 // goSleep(): Sleep (battery: chosen idle time; USB: 10 min): back to the clock face,
 //   fade the backlight out, and switch off Wi-Fi (battery only) / Bluetooth unless
 //   set to stay on. Drawing stops while asleep (except a Nest notice on USB).
@@ -4551,6 +4566,7 @@ void goSleep() {
   // save power while dark: display controller into its sleep mode, and the
   // processor down from 240 to 80 MHz (Wi-Fi, SPI, I2C, I2S and USB all
   // still work at 80; the loop just has less to do)
+  voicePause();                          // never listen while asleep
   lcd.sleep();
   Serial.println("Sleep");
   Serial.flush();
@@ -4574,6 +4590,7 @@ void wakeUp() {
   if (sleptWifi) { WiFi.mode(WIFI_STA); wifiStart(); }
   if (sleptBt) bleStart();
   sleptWifi = sleptBt = false;
+  if (voiceOn) voiceResume();
   lastTouchMs = millis();
   Serial.println("Wake");
 }
@@ -5274,6 +5291,114 @@ void micService() {
   }
 }
 
+// ============================================================================
+// VOICE: "HI ESP" WAKE WORD + TWO QUESTIONS (steps 3-4 of the voice assistant)
+// ----------------------------------------------------------------------------
+// Espressif's speech recognition (ESP-SR, models in the "model" partition -
+// needs Partition Scheme "ESP SR 16M"): WakeNet listens for "Hi ESP"; after it,
+// MultiNet listens ~6 s for one of the commands below. It wants 16 kHz, so
+// srFill() reads our 48 kHz I2S input and keeps every third sample (averaging
+// the three). Never listens while asleep. For now the result only goes to
+// Serial (+ one beep on "Hi ESP"); the answer card comes next.
+//   voice on|off     listen or not (saved; default on)
+//   voice            status + counts
+// Phonemes made with ESP_SR/tools/gen_sr_commands.py (g2p_en).
+// ============================================================================
+enum { VC_TIME, VC_NEST };
+static const sr_cmd_t VOICE_CMDS[] = {
+  { VC_TIME, "What time is it", "WcT TiM gZ gT" },
+  { VC_TIME, "What's the time", "WcTS jc TiM" },
+  { VC_TIME, "Tell me the time", "TfL Mm jc TiM" },
+  { VC_NEST, "Is the Nest on", "gZ jc NfST nN" },
+  { VC_NEST, "Is the heating on", "gZ jc hmTgl nN" },
+  { VC_NEST, "Is the thermostat on", "gZ jc vkMcSTaT nN" },
+};
+const int N_VOICE_CMDS = sizeof(VOICE_CMDS) / sizeof(VOICE_CMDS[0]);
+bool srRunning = false, srPaused = false;
+volatile int voiceEvent = -1;            // set by the SR task: 0 wake, 1 command, 2 timeout
+volatile int voiceCmd = -1, voicePhrase = -1;
+uint32_t voiceWakes = 0, voiceCmds = 0, voiceTimeouts = 0;
+unsigned long wakeAmpUntil = 0;
+
+// srFill(): ESP-SR asks for 'len' bytes of 16 kHz stereo; we read 3x as many 48 kHz frames.
+esp_err_t srFill(void*, void* out, size_t len, size_t* bytesRead, uint32_t) {
+  static int16_t* in = nullptr;
+  static size_t inCap = 0;
+  int frames = len / 4;                                  // 16 kHz stereo frames wanted
+  size_t need = (size_t)frames * 3 * 4;
+  if (need > inCap) { free(in); in = (int16_t*)heap_caps_malloc(need, MALLOC_CAP_INTERNAL); inCap = in ? need : 0; }
+  int16_t* o = (int16_t*)out;
+  if (!in || micMode) {                                  // mic test owns the input: feed silence
+    memset(out, 0, len);
+    vTaskDelay(pdMS_TO_TICKS(frames / 16 + 1));
+    *bytesRead = len;
+    return ESP_OK;
+  }
+  i2s.readBytes((char*)in, need);
+  for (int k = 0; k < frames; k++) {
+    const int16_t* f = in + k * 6;                       // three 48 kHz stereo frames
+    o[2 * k]     = (int16_t)(((int)f[0] + f[2] + f[4]) / 3);
+    o[2 * k + 1] = (int16_t)(((int)f[1] + f[3] + f[5]) / 3);
+  }
+  *bytesRead = len;
+  return ESP_OK;
+}
+
+// srEvent(): ESP-SR's handler task. Only notes what happened; loop() acts on it.
+void srEvent(void*, sr_event_t ev, int cmd, int phrase) {
+  switch (ev) {
+    case SR_EVENT_WAKEWORD: voiceEvent = 0; break;
+    case SR_EVENT_WAKEWORD_CHANNEL: sr_set_mode(SR_MODE_COMMAND); break;   // now listen for a question
+    case SR_EVENT_COMMAND: voiceCmd = cmd; voicePhrase = phrase; voiceEvent = 1; sr_set_mode(SR_MODE_WAKEWORD); break;
+    case SR_EVENT_TIMEOUT: voiceEvent = 2; sr_set_mode(SR_MODE_WAKEWORD); break;
+    default: break;
+  }
+}
+
+// voiceStart() / voicePause() / voiceResume(): start ESP-SR once; pause while asleep.
+void voiceStart() {
+  if (srRunning || !voiceOn || !audioOk) return;
+  esp_err_t e = sr_start(srFill, nullptr, SR_CHANNELS_STEREO, SR_MODE_WAKEWORD,
+                         VOICE_CMDS, N_VOICE_CMDS, srEvent, nullptr);
+  srRunning = (e == ESP_OK);
+  srPaused = false;
+  Serial.println(srRunning ? "Voice: listening for \"Hi ESP\""
+                           : "Voice: could not start (Partition Scheme must be \"ESP SR 16M\")");
+}
+void voicePause()  { if (srRunning && !srPaused) { sr_pause(); srPaused = true; } }
+void voiceResume() { if (srRunning && srPaused) { sr_resume(); srPaused = false; } }
+
+// voiceService(): Called every loop(): beep on "Hi ESP", print the question heard.
+void voiceService() {
+  int ev = voiceEvent;
+  if (ev >= 0) {
+    voiceEvent = -1;
+    if (ev == 0) {
+      voiceWakes++;
+      Serial.println("Voice: \"Hi ESP\" heard - listening for a question");
+      if (!alarmRinging && !chimeActive && !micAmp && !previewAmpUntil) {
+        setAlarmVolume(max(chimeVol, 30));
+        ampOn(true);
+        wakeBeep = true;
+        wakeAmpUntil = millis() + 250;
+      }
+    } else if (ev == 1) {
+      voiceCmds++;
+      int p = voicePhrase;
+      Out.printf("Voice: heard \"%s\" -> %s\n", (p >= 0 && p < N_VOICE_CMDS) ? VOICE_CMDS[p].str : "?",
+                 voiceCmd == VC_TIME ? "TIME" : voiceCmd == VC_NEST ? "NEST" : "?");
+    } else {
+      voiceTimeouts++;
+      Serial.println("Voice: no question heard (timeout)");
+    }
+  }
+  if (wakeAmpUntil && millis() > wakeAmpUntil && !wakeBeep) {
+    wakeAmpUntil = 0;
+    if (!alarmRinging && !chimeActive && !micAmp) ampOn(false);
+    setAlarmVolume(alarmVol);
+  }
+}
+
 // handleCommand(): Runs one text command from the Serial Monitor or a paired phone. Replies go
 //   through 'Out', which copies them to both. Secrets are stored but never echoed.
 void handleCommand(String in) {
@@ -5428,6 +5553,15 @@ void handleCommand(String in) {
     String v = in.substring(9); v.trim();
     if (v.length()) { micBoost = constrain(v.toInt(), 0, 7); prefs.putInt("micBoost", micBoost); micSetGain(micGain); }
     Out.printf("Mic gain %d (%d dB), boost %d (%d dB)\n", micGain, micGain * 3, micBoost, micBoost * 6);
+  } else if (lower == "voice on" || lower == "voice off") {
+    voiceOn = (lower == "voice on");
+    prefs.putBool("voice", voiceOn);
+    if (voiceOn) { voiceStart(); voiceResume(); } else voicePause();
+    Out.printf("Voice %s\n", voiceOn ? "ON" : "OFF");
+  } else if (lower == "voice") {
+    Out.printf("Voice %s, %s. Heard: Hi ESP %lu, questions %lu, timeouts %lu\n", voiceOn ? "ON" : "OFF",
+               !srRunning ? "not running" : srPaused ? "paused" : "listening",
+               (unsigned long)voiceWakes, (unsigned long)voiceCmds, (unsigned long)voiceTimeouts);
   } else if (lower == "version") {
     Out.printf("ClockNest %s\n", CLOCKNEST_VERSION);
   } else if (lower == "status") {
@@ -5572,6 +5706,7 @@ void setup() {
   chimeVol    = constrain(prefs.getInt("chVol", 50), 0, 100);
   micGain     = constrain(prefs.getInt("micGain", 10), 0, 10);
   micBoost    = constrain(prefs.getInt("micBoost", 5), 0, 7);
+  voiceOn     = prefs.getBool("voice", true);
   chimeFile   = prefs.getString("chSnd", "");
   quietOn     = prefs.getBool("chQt", true);
   quietFrom   = constrain(prefs.getInt("chQF", 22), 0, 23);
@@ -5614,6 +5749,7 @@ void setup() {
   }
 
   audioInit();
+  voiceStart();                          // "Hi ESP" (needs the ESP SR 16M partition scheme)
   cardFs.setMount(SD_BASE);
   if (audioOk) setAlarmVolume(alarmVol);
 #if HAVE_USB_DRIVE
@@ -5681,6 +5817,7 @@ void loop() {
   if (alarmRinging && millis() - alarmStartMs >= alarmLimitMs) stopAlarm();
   musicService();                        // keep the alarm (or chime) music fed
   micService();                          // mic test: meter lines, save + play back
+  voiceService();                        // "Hi ESP": beep + print the question heard
   chimeService();                        // hourly chime, Sound page TEST / volume preview
   // volume changed on the Clock page: three beeps 0.4 s after the last tap
   if (volChangedAt && millis() - volChangedAt > 400 && !alarmRinging && audioOk) {
