@@ -26,7 +26,10 @@
 
   VOICE: say "Hi ESP" (beep) - a blue LISTENING card shows for up to 6 s -
   then ask "What time is it?" or "Is the Nest on?": the answer card shows
-  for 6 s (a tap closes it). Never listens while asleep.
+  for 6 s (a tap closes it) and the answer is spoken at the chime volume
+  ("It's fourteen twenty-three", "The Nest is on, heating to 68 degrees")
+  from clips in /voice on the SD card (Python/make_voice_clips on a Mac,
+  British voice Daniel by default). Never listens while asleep.
 
   TURN IT (motion sensor)
     upright / upside down   the face above (picture turned to read correctly)
@@ -109,6 +112,8 @@
                                       /mic_test.wav + play back / play again
     voice [on|off]                    "Hi ESP" wake word + questions (status / on / off)
     voice start                       start listening now (after the crash guard held it off)
+    say time | say nest               speak an answer now (clips: /voice on the SD card,
+                                      made with Python/make_voice_clips on a Mac)
     mic gain [0-10]                   mic gain, 0-30 dB in 3 dB steps (default 10)
     mic boost [0-7]                   extra digital mic gain, 0-42 dB in 6 dB steps (default 5)
     bl <10-100>                       battery brightness % (time is always 24-hour)
@@ -180,7 +185,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.4.0"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.5.0"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -672,6 +677,10 @@ int16_t* micRec = nullptr;               // stereo 48 kHz, MIC_REC_S seconds
 const int MIC_REC_S = 4;
 volatile int micRecLen = 0;              // frames recorded
 volatile bool micPlaying = false;        // the beep task is playing micRec
+// spoken answers: clips from /voice on the SD card joined in PSRAM, played by the beep task
+int16_t* speakBuf = nullptr;             // mono, speakRate Hz
+volatile int speakLen = 0, speakRate = 24000;
+volatile bool speakPlaying = false;
 
 void makeBell() {
   float* acc = (float*)ps_malloc(BELL_LEN * sizeof(float));
@@ -726,6 +735,26 @@ void playBell() {
 void beepTask(void*) {
   for (;;) {
     if (chimeBell && !alarmRinging) { playBell(); continue; }
+    if (speakPlaying && !alarmRinging) {   // spoken answer: mono speakRate -> 48 kHz stereo
+      static int16_t st[SAMPLE_RATE / 100 * 2];
+      const int N = SAMPLE_RATE / 100;    // 10 ms of output
+      int f = SAMPLE_RATE / speakRate;    // 2 for 24 kHz clips (linear in-between)
+      if (f < 1) f = 1;
+      int outLen = speakLen * f;
+      for (int o = 0; o < outLen && speakPlaying && !alarmRinging; o += N) {
+        int n = min(N, outLen - o);
+        for (int k = 0; k < n; k++) {
+          int idx = (o + k) / f, fr = (o + k) % f;
+          int a = speakBuf[idx], b = idx + 1 < speakLen ? speakBuf[idx + 1] : a;
+          st[2 * k] = st[2 * k + 1] = (int16_t)(a + (b - a) * fr / f);
+        }
+        for (int k = n; k < N; k++) st[2 * k] = st[2 * k + 1] = 0;
+        i2s.write((const uint8_t*)st, sizeof(st));
+      }
+      for (int i = 0; i < 4; i++) i2s.write((const uint8_t*)silenceBuf, sizeof(silenceBuf));
+      speakPlaying = false;               // done: speakService() switches the amp off
+      continue;
+    }
     if (micPlaying && !alarmRinging) {      // mic test playback
       const int N = SAMPLE_RATE / 100;    // 10 ms of stereo frames
       for (int i = 0; i + N <= micRecLen && micPlaying && !alarmRinging; i += N)
@@ -4980,6 +5009,142 @@ void micService() {
 }
 
 // ============================================================================
+// SPOKEN ANSWERS (step 5): clips made on the Mac (Python/make_voice_clips),
+// copied to /voice on the SD card: 16-bit mono WAV (24 kHz). The answer is
+// built from them in PSRAM (each clip trimmed of its silence, 40 ms between)
+// and played at the chime volume while the answer card shows.
+//   say time | say nest   speak an answer now (test)
+// ============================================================================
+const int SPEAK_MAX_S = 10;
+bool speakAmp = false;
+
+// speakAppend(): Adds one clip (/voice/<name>.wav) to speakBuf. false if missing.
+bool speakAppend(const char* name, int& len, int cap) {
+  String path = sdFull(String("/voice/") + name + ".wav");
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) { Serial.printf("Speak: missing /voice/%s.wav\n", name); return false; }
+  uint8_t h[12];
+  bool ok = fread(h, 1, 12, f) == 12 && !memcmp(h, "RIFF", 4) && !memcmp(h + 8, "WAVE", 4);
+  uint32_t dataLen = 0; uint16_t ch = 1, bits = 16; uint32_t rate = 24000;
+  while (ok) {                           // walk the chunks: fmt, then data
+    uint8_t c[8];
+    if (fread(c, 1, 8, f) != 8) { ok = false; break; }
+    uint32_t sz = c[4] | c[5] << 8 | c[6] << 16 | (uint32_t)c[7] << 24;
+    if (!memcmp(c, "fmt ", 4)) {
+      uint8_t fm[16];
+      if (sz < 16 || fread(fm, 1, 16, f) != 16) { ok = false; break; }
+      ch = fm[2] | fm[3] << 8; rate = fm[4] | fm[5] << 8 | fm[6] << 16 | (uint32_t)fm[7] << 24; bits = fm[14] | fm[15] << 8;
+      fseek(f, sz - 16 + (sz & 1), SEEK_CUR);
+    } else if (!memcmp(c, "data", 4)) { dataLen = sz; break; }
+    else fseek(f, sz + (sz & 1), SEEK_CUR);
+  }
+  if (!ok || ch != 1 || bits != 16 || !dataLen) { fclose(f); Serial.printf("Speak: %s.wav is not 16-bit mono\n", name); return false; }
+  speakRate = rate;
+  int n = dataLen / 2;
+  if (len + n > cap) n = cap - len;
+  n = fread(speakBuf + len, 2, n, f);
+  fclose(f);
+  // trim: drop the quiet start and end (keep 15 ms / 30 ms), then a 40 ms gap
+  int a = 0, b = n - 1;
+  int16_t* p = speakBuf + len;
+  while (a < n && abs(p[a]) < 300) a++;
+  while (b > a && abs(p[b]) < 300) b--;
+  a = max(0, a - (int)rate * 15 / 1000);
+  b = min(n - 1, b + (int)rate * 30 / 1000);
+  int keep = b >= a ? b - a + 1 : 0;
+  memmove(p, p + a, keep * 2);
+  len += keep;
+  int gap = min((int)rate * 40 / 1000, cap - len);
+  memset(speakBuf + len, 0, gap * 2);
+  len += gap;
+  return true;
+}
+
+// speakClips(): Joins the named clips and starts playing them.
+void speakClips(const std::vector<String>& names) {
+  if (!audioOk || alarmRinging || chimeActive || micAmp || usbDriveOn || speakPlaying) return;
+  const int cap = 48000 * SPEAK_MAX_S;
+  if (!speakBuf) speakBuf = (int16_t*)ps_malloc(cap * 2);
+  if (!speakBuf) return;
+  bool was = sdMounted;
+  if (sdMount(false) != ESP_OK) { Serial.println("Speak: no SD card"); return; }
+  int len = 0;
+  for (auto& n : names) speakAppend(n.c_str(), len, cap);
+  if (!was) sdUnmount();
+  if (!len) return;
+  speakLen = len;
+  setAlarmVolume(max(chimeVol, 30));
+  ampOn(true);
+  speakAmp = true;
+  speakPlaying = true;
+}
+
+// numClips(): A number 0-99 as clips (nNN); Celsius halves add "point five".
+void numClips(std::vector<String>& v, const String& t) {
+  int whole = constrain(t.toInt(), 0, 99);
+  char b[8];
+  snprintf(b, sizeof(b), "n%02d", whole);
+  v.push_back(b);
+  if (t.indexOf(".5") >= 0) { v.push_back("point"); v.push_back("n05"); }
+}
+
+// speakTime(): "It's fourteen twenty-three" / "It's oh nine oh five" / "It's fourteen hundred".
+void speakTime() {
+  struct tm t;
+  if (!nowLocal(t)) return;
+  std::vector<String> v;
+  char b[8];
+  v.push_back("its");
+  if (t.tm_hour >= 1 && t.tm_hour <= 9) v.push_back("oh");
+  snprintf(b, sizeof(b), "n%02d", t.tm_hour); v.push_back(b);
+  if (t.tm_min == 0) v.push_back("hundred");
+  else {
+    if (t.tm_min <= 9) v.push_back("oh");
+    snprintf(b, sizeof(b), "n%02d", t.tm_min); v.push_back(b);
+  }
+  speakClips(v);
+}
+
+// speakNest(): "The Nest is on, heating to sixty-eight degrees." etc. (same facts as the card)
+void speakNest() {
+  NestState st;
+  xSemaphoreTake(nestLock, portMAX_DELAY);
+  st = nest;
+  xSemaphoreGive(nestLock);
+  std::vector<String> v;
+  if (!nestConfigured()) v.push_back("nest_not_set");
+  else if (!st.valid) v.push_back("nest_unknown");
+  else {
+    bool f = st.scaleF, eco = !strcmp(st.eco, "MANUAL_ECO");
+    String heat = fmtTemp(st.heatC, f), cool = fmtTemp(st.coolC, f);
+    bool heating = !strcmp(st.hvac, "HEATING"), cooling = !strcmp(st.hvac, "COOLING");
+    if (eco || !strcmp(st.mode, "OFF") || !st.mode[0]) {
+      v.push_back("nest_off");
+      if (eco) v.push_back("eco");
+    } else {
+      v.push_back("nest_on");
+      if (!strcmp(st.mode, "HEAT"))      { v.push_back(heating ? "heating_to" : "heat_set"); numClips(v, heat); }
+      else if (!strcmp(st.mode, "COOL")) { v.push_back(cooling ? "cooling_to" : "cool_set"); numClips(v, cool); }
+      else if (heating) { v.push_back("heating_to"); numClips(v, heat); }
+      else if (cooling) { v.push_back("cooling_to"); numClips(v, cool); }
+      else { v.push_back("auto_between"); numClips(v, heat); v.push_back("and"); numClips(v, cool); }
+      v.push_back("degrees");
+    }
+  }
+  speakClips(v);
+}
+
+// speakService(): Called every loop(): amp off and the alarm volume back after speaking.
+void speakService() {
+  if (speakAmp && !speakPlaying) {
+    speakAmp = false;
+    delay(30);
+    if (!alarmRinging && !chimeActive) ampOn(false);
+    setAlarmVolume(alarmVol);
+  }
+}
+
+// ============================================================================
 // VOICE: "HI ESP" WAKE WORD + TWO QUESTIONS (steps 3-4 of the voice assistant)
 // ----------------------------------------------------------------------------
 // Espressif's speech recognition (ESP-SR, models in the "model" partition -
@@ -5241,8 +5406,8 @@ void voiceService() {
       voiceCmds++;
       // (only the command is reliable: MultiNet numbers the phrases in its own order)
       Out.printf("Voice: heard a %s question\n", voiceCmd == VC_TIME ? "TIME" : voiceCmd == VC_NEST ? "NEST" : "?");
-      if (voiceCmd == VC_TIME) voiceCardShow(VCARD_TIME, VCARD_ANSWER_MS);
-      else if (voiceCmd == VC_NEST) voiceCardShow(VCARD_NEST, VCARD_ANSWER_MS);
+      if (voiceCmd == VC_TIME) { voiceCardShow(VCARD_TIME, VCARD_ANSWER_MS); speakTime(); }
+      else if (voiceCmd == VC_NEST) { voiceCardShow(VCARD_NEST, VCARD_ANSWER_MS); speakNest(); }
     } else {
       voiceTimeouts++;
       Serial.println("Voice: no question heard (timeout)");
@@ -5427,6 +5592,10 @@ void handleCommand(String in) {
     prefs.putBool("voice", voiceOn);
     if (voiceOn) { voiceStart(); voiceResume(); } else voicePause();
     Out.printf("Voice %s\n", voiceOn ? "ON" : "OFF");
+  } else if (lower == "say time") {
+    speakTime();
+  } else if (lower == "say nest") {
+    speakNest();
   } else if (lower == "voice start") {
     crashRun = 0; voiceStart();
   } else if (lower == "voice") {
@@ -5697,6 +5866,7 @@ void loop() {
   musicService();                        // keep the alarm (or chime) music fed
   micService();                          // mic test: meter lines, save + play back
   voiceService();                        // "Hi ESP": beep + print the question heard
+  speakService();                        // spoken answers: amp off when done
   chimeService();                        // hourly chime, Sound page TEST / volume preview
   // volume changed on the Clock page: three beeps 0.4 s after the last tap
   if (volChangedAt && millis() - volChangedAt > 400 && !alarmRinging && audioOk) {
