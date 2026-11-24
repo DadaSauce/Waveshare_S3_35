@@ -1,0 +1,10 @@
+# ClockNest flash layout (16 MB): same as "ESP SR 16M", but one 6 MB app instead of
+# two 3 MB ones (no over-the-air updates). Settings (nvs) and the voice model stay
+# where ESP SR 16M puts them. Used automatically because it sits next to the sketch.
+# Name,   Type, SubType,  Offset,   Size,     Flags
+nvs,      data, nvs,      0x9000,   0x5000,
+otadata,  data, ota,      0xe000,   0x2000,
+app0,     app,  ota_0,    0x10000,  0x600000,
+spiffs,   data, spiffs,   0x610000, 0x600000,
+model,    data, spiffs,   0xC10000, 0x3E0000,
+coredump, data, coredump, 0xFF0000, 0x10000,

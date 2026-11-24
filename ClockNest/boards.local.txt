@@ -1,0 +1,13 @@
+# ClockNest: adds the Partition Scheme "ClockNest SR 16M (6MB APP/3.9MB MODEL)" to
+# "ESP32S3 Dev Module". The voice code (ESP-SR) makes the app ~4.4 MB, more than the
+# 3 MB the built-in "ESP SR 16M" allows. The flash layout itself comes from
+# partitions.csv next to the sketch; this only raises the size limit and keeps
+# uploading the voice model (srmodels.bin) at 0xC10000.
+#
+# Install: copy this file into the ESP32 core folder, then restart the Arduino IDE:
+#   ~/Library/Arduino15/packages/esp32/hardware/esp32/<core version>/boards.local.txt
+# (a core update removes it - copy it again after updating)
+esp32s3.menu.PartitionScheme.clocknest_sr=ClockNest SR 16M (6MB APP/3.9MB MODEL)
+esp32s3.menu.PartitionScheme.clocknest_sr.build.partitions=esp_sr_16
+esp32s3.menu.PartitionScheme.clocknest_sr.upload.maximum_size=6291456
+esp32s3.menu.PartitionScheme.clocknest_sr.upload.extra_flags=0xC10000 {build.path}/srmodels.bin
