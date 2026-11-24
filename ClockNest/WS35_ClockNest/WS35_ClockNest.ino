@@ -26,7 +26,7 @@
 
   VOICE: say "Hi ESP" (beep) - a blue LISTENING card shows for up to 6 s -
   then ask "What time is it?" or "Is the Nest on?": the answer card shows
-  for 6 s (a tap closes it) and the answer is spoken at the chime volume
+  for 6 s (a tap closes it) and the answer is spoken ('voice vol')
   ("It's fourteen twenty-three", "The Nest is on, heating to 68 degrees")
   from clips in /voice on the SD card (Python/make_voice_clips on a Mac,
   British voice Daniel by default). Never listens while asleep.
@@ -112,6 +112,7 @@
                                       /mic_test.wav + play back / play again
     voice [on|off]                    "Hi ESP" wake word + questions (status / on / off)
     voice start                       start listening now (after the crash guard held it off)
+    voice vol [10-100]                spoken answers' volume (default 85; separate from the chime)
     say time | say nest               speak an answer now (clips: /voice on the SD card,
                                       made with Python/make_voice_clips on a Mac)
     mic gain [0-10]                   mic gain, 0-30 dB in 3 dB steps (default 10)
@@ -185,7 +186,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.5.1"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.5.2"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -428,6 +429,7 @@ long lastAlarmKey = -1;
 bool chimeOn = true;                     // "chOn"
 int  micGain = 10;                       // "micGain": mic analogue gain 0-10 = 0-30 dB (3 dB steps)
 bool voiceOn = true;                     // "voice": listen for "Hi ESP" while awake
+int  voiceVol = 85;                      // "voiceVol": spoken answers' volume, % (own, not the chime's)
 int  micBoost = 5;                       // "micBoost": extra digital gain 0-7 = 0-42 dB (6 dB steps)
 int  chimeVol = 50;                      // "chVol", %, 5% steps (the alarm has its own)
 String chimeFile;                        // "chSnd": a file on the SD card ("" = built-in bell)
@@ -5013,7 +5015,7 @@ void micService() {
 // copied to /voice on the SD card: 16-bit mono WAV (24 kHz). A whole-sentence
 // clip is played if there is one (/voice/time/tHHMM, /voice/nest/...), else
 // the answer is joined from single words (trimmed, 40 ms between). Raised to
-// full level, played at the chime volume while the answer card shows.
+// full level (+ soft compression), played at 'voice vol' while the card shows.
 //   say time | say nest   speak an answer now (test)
 // ============================================================================
 const int SPEAK_MAX_S = 10;
@@ -5079,9 +5081,16 @@ void speakClips(const String& sentence, const std::vector<String>& names) {
   int peak = 1;                          // normalise: loudest sample to ~90 % of full scale
   for (int i = 0; i < len; i++) peak = max(peak, abs((int)speakBuf[i]));
   float g = min(29500.0f / peak, 12.0f);
-  if (g > 1.05f) for (int i = 0; i < len; i++) speakBuf[i] = (int16_t)lroundf(speakBuf[i] * g);
+  // + soft compression (quiet syllables up ~8 dB, peaks stay): speech then sounds
+  //   as loud as the chime's bell at the same setting
+  const float K = 2.5f;
+  for (int i = 0; i < len; i++) {
+    float x = speakBuf[i] * g / 32767.0f;
+    float y = x * K / (1.0f + (K - 1.0f) * fabsf(x));
+    speakBuf[i] = (int16_t)lroundf(y * 30000.0f);
+  }
   speakLen = len;
-  setAlarmVolume(max(chimeVol, 30));
+  setAlarmVolume(voiceVol);              // its own volume ('voice vol'), not the chime's
   ampOn(true);
   speakAmp = true;
   speakPlaying = true;
@@ -5611,6 +5620,10 @@ void handleCommand(String in) {
     prefs.putBool("voice", voiceOn);
     if (voiceOn) { voiceStart(); voiceResume(); } else voicePause();
     Out.printf("Voice %s\n", voiceOn ? "ON" : "OFF");
+  } else if (lower.startsWith("voice vol")) {
+    String v = in.substring(9); v.trim();
+    if (v.length()) { voiceVol = constrain(v.toInt(), 10, 100); prefs.putInt("voiceVol", voiceVol); speakTime(); }
+    Out.printf("Voice volume %d%%\n", voiceVol);
   } else if (lower == "say time") {
     speakTime();
   } else if (lower == "say nest") {
@@ -5778,6 +5791,7 @@ void setup() {
   micGain     = constrain(prefs.getInt("micGain", 10), 0, 10);
   micBoost    = constrain(prefs.getInt("micBoost", 5), 0, 7);
   voiceOn     = prefs.getBool("voice", true);
+  voiceVol    = constrain(prefs.getInt("voiceVol", 85), 10, 100);
   chimeFile   = prefs.getString("chSnd", "");
   quietOn     = prefs.getBool("chQt", true);
   quietFrom   = constrain(prefs.getInt("chQF", 22), 0, 23);
