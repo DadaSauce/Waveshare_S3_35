@@ -98,10 +98,11 @@
              "ESP32-audioI2S" (schreibfaul1) - the copy Waveshare ships,
              v3.3.0: install ESP32-audioI2S-master.zip from the project
              folder with Sketch > Include Library > Add .ZIP Library.
-  BOARD:     "ESP32S3 Dev Module", USB CDC On Boot: Enabled, Flash 16MB,
-             PSRAM: OPI PSRAM, Partition: ESP SR 16M (3MB APP/7MB SPIFFS/
-             2.9MB MODEL) - the voice models upload with the sketch.
-             (16M Flash (3MB APP/9.9MB FATFS) still works, without voice.)
+  BOARD:     "ESP32S3 Dev Module" (ESP32 core 3.3.x), USB CDC On Boot: Enabled,
+             Flash 16MB, PSRAM: OPI PSRAM, Partition Scheme: "ClockNest SR 16M
+             (6MB APP/3.9MB MODEL)" - added by ../boards.local.txt (copy it into
+             the core folder once; see the comment in it). partitions.csv next
+             to this sketch sets the layout; the voice model uploads with it.
              For USB DRIVE mode also: USB Mode: USB-OTG (TinyUSB) and
              Upload Mode: USB-OTG CDC (TinyUSB). Without those it still
              builds; the USB button just explains what to change.
@@ -5302,16 +5303,16 @@ void micService() {
 // Serial (+ one beep on "Hi ESP"); the answer card comes next.
 //   voice on|off     listen or not (saved; default on)
 //   voice            status + counts
-// Phonemes made with ESP_SR/tools/gen_sr_commands.py (g2p_en).
+// Needs ESP32 core 3.3.x (commands are plain text; one mic channel, "M").
 // ============================================================================
 enum { VC_TIME, VC_NEST };
 static const sr_cmd_t VOICE_CMDS[] = {
-  { VC_TIME, "What time is it", "WcT TiM gZ gT" },
-  { VC_TIME, "What's the time", "WcTS jc TiM" },
-  { VC_TIME, "Tell me the time", "TfL Mm jc TiM" },
-  { VC_NEST, "Is the Nest on", "gZ jc NfST nN" },
-  { VC_NEST, "Is the heating on", "gZ jc hmTgl nN" },
-  { VC_NEST, "Is the thermostat on", "gZ jc vkMcSTaT nN" },
+  { VC_TIME, "what time is it" },
+  { VC_TIME, "what is the time" },
+  { VC_TIME, "tell me the time" },
+  { VC_NEST, "is the nest on" },
+  { VC_NEST, "is the heating on" },
+  { VC_NEST, "is the thermostat on" },
 };
 const int N_VOICE_CMDS = sizeof(VOICE_CMDS) / sizeof(VOICE_CMDS[0]);
 bool srRunning = false, srPaused = false;
@@ -5320,11 +5321,12 @@ volatile int voiceCmd = -1, voicePhrase = -1;
 uint32_t voiceWakes = 0, voiceCmds = 0, voiceTimeouts = 0;
 unsigned long wakeAmpUntil = 0;
 
-// srFill(): ESP-SR asks for 'len' bytes of 16 kHz stereo; we read 3x as many 48 kHz frames.
+// srFill(): ESP-SR asks for 'len' bytes of 16 kHz mono; we read 3x as many 48 kHz
+//   stereo frames and average each three left samples (the mic is on both slots).
 esp_err_t srFill(void*, void* out, size_t len, size_t* bytesRead, uint32_t) {
   static int16_t* in = nullptr;
   static size_t inCap = 0;
-  int frames = len / 4;                                  // 16 kHz stereo frames wanted
+  int frames = len / 2;                                  // 16 kHz mono samples wanted
   size_t need = (size_t)frames * 3 * 4;
   if (need > inCap) { free(in); in = (int16_t*)heap_caps_malloc(need, MALLOC_CAP_INTERNAL); inCap = in ? need : 0; }
   int16_t* o = (int16_t*)out;
@@ -5337,8 +5339,7 @@ esp_err_t srFill(void*, void* out, size_t len, size_t* bytesRead, uint32_t) {
   i2s.readBytes((char*)in, need);
   for (int k = 0; k < frames; k++) {
     const int16_t* f = in + k * 6;                       // three 48 kHz stereo frames
-    o[2 * k]     = (int16_t)(((int)f[0] + f[2] + f[4]) / 3);
-    o[2 * k + 1] = (int16_t)(((int)f[1] + f[3] + f[5]) / 3);
+    o[k] = (int16_t)(((int)f[0] + f[2] + f[4]) / 3);
   }
   *bytesRead = len;
   return ESP_OK;
@@ -5347,8 +5348,8 @@ esp_err_t srFill(void*, void* out, size_t len, size_t* bytesRead, uint32_t) {
 // srEvent(): ESP-SR's handler task. Only notes what happened; loop() acts on it.
 void srEvent(void*, sr_event_t ev, int cmd, int phrase) {
   switch (ev) {
-    case SR_EVENT_WAKEWORD: voiceEvent = 0; break;
-    case SR_EVENT_WAKEWORD_CHANNEL: sr_set_mode(SR_MODE_COMMAND); break;   // now listen for a question
+    case SR_EVENT_WAKEWORD: voiceEvent = 0; sr_set_mode(SR_MODE_COMMAND); break;   // now listen for a question
+    case SR_EVENT_WAKEWORD_CHANNEL: break;                // (one mic: not sent)
     case SR_EVENT_COMMAND: voiceCmd = cmd; voicePhrase = phrase; voiceEvent = 1; sr_set_mode(SR_MODE_WAKEWORD); break;
     case SR_EVENT_TIMEOUT: voiceEvent = 2; sr_set_mode(SR_MODE_WAKEWORD); break;
     default: break;
@@ -5358,7 +5359,7 @@ void srEvent(void*, sr_event_t ev, int cmd, int phrase) {
 // voiceStart() / voicePause() / voiceResume(): start ESP-SR once; pause while asleep.
 void voiceStart() {
   if (srRunning || !voiceOn || !audioOk) return;
-  esp_err_t e = sr_start(srFill, nullptr, SR_CHANNELS_STEREO, SR_MODE_WAKEWORD,
+  esp_err_t e = sr_start(srFill, nullptr, SR_CHANNELS_MONO, SR_MODE_WAKEWORD, "M",
                          VOICE_CMDS, N_VOICE_CMDS, srEvent, nullptr);
   srRunning = (e == ESP_OK);
   srPaused = false;
