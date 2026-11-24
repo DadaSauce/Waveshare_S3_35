@@ -192,7 +192,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.3.2"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.3.3"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -448,6 +448,11 @@ const char* NTP1 = "pool.ntp.org";
 const char* NTP2 = "time.nist.gov";
 
 volatile bool sntpDone = false;
+// NTP and HTTPS must not look up names at the same moment: the core's (3.3.x)
+// name lookup for HTTPS can run NTP's pending lookup from the wrong task, and
+// that crashes (lwIP "Required to lock TCPIP core"). Nest/weather wait for it.
+volatile bool ntpOnce = false;           // NTP answered at least once since power-up
+volatile unsigned long ntpQuietUntil = 0;   // a sync was just asked for: hold HTTPS until then
 time_t lastSyncOk = 0;
 bool rtcFound = false, rtcValidAtBoot = false;
 
@@ -1270,10 +1275,14 @@ void weatherService() {                  // called from the network task
 //   commands from the touch screen, and polling the thermostat once a minute
 //   (or 1.5 s after a command).
 void nestTask(void*) {
-  unsigned long lastPoll = 0;
+  unsigned long lastPoll = 0, wifiUpAt = 0;
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(200));
-    if (WiFi.status() != WL_CONNECTED) continue;
+    if (WiFi.status() != WL_CONNECTED) { wifiUpAt = 0; continue; }
+    if (!wifiUpAt) wifiUpAt = millis();
+    // keep clear of NTP's name lookup: first sync (or 20 s), and any sync asked for
+    if (!ntpOnce && millis() - wifiUpAt < 20000) continue;
+    if (ntpQuietUntil && (long)(millis() - ntpQuietUntil) < 0) continue;
     weatherService();
     if (!nestConfigured()) continue;
     if (accessToken.length() == 0 || (long)(tokenExpiresAt - millis()) < 60000) {
@@ -1338,7 +1347,7 @@ String fmtTemp(float c, bool f) {        // whole degrees in F, halves in C
 // Wi-Fi stays connected (the Nest and weather need it). NTP sets the clock at
 // power-up and every 24 h; each sync is also written to the RTC.
 // ============================================================================
-void onSntpSync(struct timeval*) { sntpDone = true; }
+void onSntpSync(struct timeval*) { sntpDone = true; ntpOnce = true; ntpQuietUntil = 0; }
 
 // wifiStart(): Starts (or restarts) connecting to the saved network, unless Wi-Fi is
 //   switched off. Auto-reconnect is on, so drop-outs heal by themselves.
@@ -4942,6 +4951,7 @@ void pressSettings(int id) {
       if (WiFi.status() != WL_CONNECTED) {
         savedMsg = "No Wi-Fi - can't sync"; savedMsgColor = C_BAD;
       } else {
+        ntpQuietUntil = millis() + 8000;   // (Nest / weather wait - see ntpOnce)
         sntp_restart();                  // the result arrives in loop() (sntpDone)
         clockSyncAsked = true;
         savedMsg = "Syncing..."; savedMsgColor = C_HOUR;
@@ -5367,6 +5377,9 @@ void voiceStart() {
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
   Serial.flush();
+  // Wi-Fi power saving off while voice runs: with it on, the radio's wake-up
+  // (PHY PLL timer) crashed the Wi-Fi task once voice was running
+  WiFi.setSleep(false);
   esp_err_t e = sr_start(srFill, nullptr, SR_CHANNELS_MONO, SR_MODE_WAKEWORD, "M",
                          VOICE_CMDS, N_VOICE_CMDS, srEvent, nullptr);
   srRunning = (e == ESP_OK);
@@ -5462,6 +5475,7 @@ void handleCommand(String in) {
     Out.printf("Bluetooth: %s, PIN %06u, %s\n", btOn ? "on" : "off", (unsigned)btPin,
                   bleSecure ? "phone paired" : (bleConnected ? "phone connected (not paired)" : "no phone"));
   } else if (lower == "sync") {
+    ntpQuietUntil = millis() + 8000;
     sntp_restart();
     Out.println("NTP sync requested");
   } else if (lower.startsWith("nest ")) {
