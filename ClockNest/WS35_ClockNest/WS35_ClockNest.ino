@@ -176,8 +176,8 @@
 */
 
 #define LGFX_USE_V1
+#include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
 #include <LovyanGFX.hpp>
-#include <Wire.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
