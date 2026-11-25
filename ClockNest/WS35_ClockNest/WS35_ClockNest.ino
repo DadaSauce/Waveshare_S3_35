@@ -25,8 +25,14 @@
                HEAT, COOL, AUTO, OFF, ECO, in the thermostat's own unit.
 
   VOICE: say "Hi ESP" (beep) - a blue LISTENING card shows for up to 6 s -
-  then ask "What time is it?" or "Is the Nest on?": the answer card shows
-  for 6 s (a tap closes it) and the answer is spoken ('voice vol')
+  then say one of:
+    what time is it / is the Nest on / what is the temperature /
+    what is the weather (today / tomorrow) / what day is it / what is the date /
+    alarm on|off / chime on|off / heat on|off / A C on|off / eco on / Nest off /
+    set heat to 50..90 / set A C to 50..90   (degrees F)
+  The answer card shows for 6 s (a tap closes it) and the answer is spoken
+  ('voice vol'); speech that matches nothing gets "Sorry, I don't have the
+  answer to your question".
   ("It's fourteen twenty-three", "The Nest is on, heating to 68 degrees")
   from clips in /voice on the SD card (Python/make_voice_clips on a Mac,
   British voice Daniel by default). Never listens while asleep.
@@ -186,7 +192,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.6.3"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.7.0"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -309,6 +315,14 @@ struct NestNotice {
 };
 
 struct NestSnap { bool valid = false; char mode[12] = "", hvac[12] = ""; bool eco = false; String heat, cool; };
+
+struct VoiceRing {                      // a voice answer card: icon in a ring, title, two lines
+  char title[28] = "", big[12] = "", l2[40] = "", l3[40] = "";
+  uint16_t col = 0xFFFF, iconCol = 0xFFFF;
+  int icon = 0, wxCode = 0;
+};
+
+VoiceRing vRing;                         // the voice command card being shown
 
 LGFX lcd;
 LGFX_Sprite frame(&lcd);                // 320 x 480 off-screen frame in PSRAM
@@ -5056,13 +5070,27 @@ void speakClips(const String& sentence, const std::vector<String>& names) {
   speakPlaying = true;
 }
 
-// numClips(): A number 0-99 as clips (nNN); Celsius halves add "point five".
+// numClips(): A number 0-99 as clips (nNN); Celsius halves add "point five"; below zero "minus".
 void numClips(std::vector<String>& v, const String& t) {
+  if (t.startsWith("-")) { v.push_back("minus"); numClips(v, t.substring(1)); return; }
   int whole = constrain(t.toInt(), 0, 99);
   char b[8];
   snprintf(b, sizeof(b), "n%02d", whole);
   v.push_back(b);
   if (t.indexOf(".5") >= 0) { v.push_back("point"); v.push_back("n05"); }
+}
+
+// timeClips(): HH:MM as said on a 24-hour clock: "fourteen twenty-three", "oh nine oh five",
+//   "fourteen hundred".
+void timeClips(std::vector<String>& v, int h, int m) {
+  char b[8];
+  if (h >= 1 && h <= 9) v.push_back("oh");
+  snprintf(b, sizeof(b), "n%02d", h); v.push_back(b);
+  if (m == 0) v.push_back("hundred");
+  else {
+    if (m <= 9) v.push_back("oh");
+    snprintf(b, sizeof(b), "n%02d", m); v.push_back(b);
+  }
 }
 
 // speakTime(): "It's fourteen twenty-three" / "It's oh nine oh five" / "It's fourteen hundred".
@@ -5145,21 +5173,62 @@ void speakService() {
 //   voice            status + counts
 // Needs ESP32 core 3.3.x (commands are plain text; one mic channel, "M").
 // ============================================================================
-enum { VC_TIME, VC_NEST };
-static const cn_sr_cmd_t VOICE_CMDS[] = {
-  { VC_TIME, "what time is it" },
-  { VC_TIME, "what is the time" },
-  { VC_TIME, "tell me the time" },
-  { VC_NEST, "is the nest on" },
-  { VC_NEST, "is nest on" },
-  { VC_NEST, "is the heating on" },
+enum { VC_TIME, VC_NEST, VC_ALARM_ON, VC_ALARM_OFF, VC_CHIME_ON, VC_CHIME_OFF, VC_HEAT_ON, VC_HEAT_OFF,
+       VC_AC_ON, VC_AC_OFF, VC_ECO_ON, VC_NEST_OFF, VC_TEMP, VC_WX_TODAY, VC_WX_TOMORROW, VC_DAY, VC_DATE,
+       VC_SET_HEAT = 100, VC_SET_AC = 200 };   // + the degrees F said (50-90)
+const int VC_TEMP_LO = 50, VC_TEMP_HI = 90;
+struct VoicePhrase { int id; const char* text; };
+static const VoicePhrase VOICE_FIXED[] = {
+  { VC_TIME, "what time is it" }, { VC_TIME, "what is the time" }, { VC_TIME, "tell me the time" },
+  { VC_NEST, "is the nest on" }, { VC_NEST, "is nest on" }, { VC_NEST, "is the heating on" },
   { VC_NEST, "is the thermostat on" },
+  { VC_ALARM_ON, "alarm on" }, { VC_ALARM_ON, "turn the alarm on" }, { VC_ALARM_ON, "turn on the alarm" },
+  { VC_ALARM_OFF, "alarm off" }, { VC_ALARM_OFF, "turn the alarm off" }, { VC_ALARM_OFF, "turn off the alarm" },
+  { VC_CHIME_ON, "chime on" }, { VC_CHIME_ON, "turn the chime on" }, { VC_CHIME_ON, "turn on the chime" },
+  { VC_CHIME_OFF, "chime off" }, { VC_CHIME_OFF, "turn the chime off" }, { VC_CHIME_OFF, "turn off the chime" },
+  { VC_HEAT_ON, "heat on" }, { VC_HEAT_ON, "heater on" }, { VC_HEAT_ON, "turn the heat on" }, { VC_HEAT_ON, "turn on the heat" },
+  { VC_HEAT_OFF, "heat off" }, { VC_HEAT_OFF, "heater off" }, { VC_HEAT_OFF, "turn the heat off" }, { VC_HEAT_OFF, "turn off the heat" },
+  { VC_AC_ON, "a c on" }, { VC_AC_ON, "turn the a c on" }, { VC_AC_ON, "turn on the a c" }, { VC_AC_ON, "air conditioning on" },
+  { VC_AC_OFF, "a c off" }, { VC_AC_OFF, "turn the a c off" }, { VC_AC_OFF, "turn off the a c" }, { VC_AC_OFF, "air conditioning off" },
+  { VC_ECO_ON, "eco on" }, { VC_ECO_ON, "eco mode on" }, { VC_ECO_ON, "turn on eco mode" },
+  { VC_NEST_OFF, "nest off" }, { VC_NEST_OFF, "turn the nest off" }, { VC_NEST_OFF, "turn off the nest" },
+  { VC_TEMP, "what is the temperature" }, { VC_TEMP, "how warm is it" },
+  { VC_WX_TODAY, "what is the weather" }, { VC_WX_TODAY, "what is the weather today" }, { VC_WX_TODAY, "how is the weather" },
+  { VC_WX_TOMORROW, "what is the weather tomorrow" }, { VC_WX_TOMORROW, "how is the weather tomorrow" },
+  { VC_DAY, "what day is it" }, { VC_DAY, "what day is today" },
+  { VC_DATE, "what is the date" }, { VC_DATE, "what is the date today" },
 };
-const int N_VOICE_CMDS = sizeof(VOICE_CMDS) / sizeof(VOICE_CMDS[0]);
+std::vector<cn_sr_cmd_t> voiceCmdList;   // the fixed phrases + "set heat / a c to 50..90"
+
+// spokenNum(): 0-99 in words for a command phrase ("sixty eight").
+String spokenNum(int n) {
+  static const char* O[20] = { "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+                               "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen" };
+  static const char* T[10] = { "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety" };
+  if (n < 20) return O[n];
+  return String(T[n / 10]) + (n % 10 ? String(" ") + O[n % 10] : String(""));
+}
+
+// voiceBuildCommands(): The full phrase list for MultiNet (~210 of its 400).
+void voiceBuildCommands() {
+  voiceCmdList.clear();
+  auto add = [](int id, const String& t) { cn_sr_cmd_t c; c.command_id = id; strlcpy(c.str, t.c_str(), sizeof(c.str)); voiceCmdList.push_back(c); };
+  for (auto& p : VOICE_FIXED) add(p.id, p.text);
+  for (int t = VC_TEMP_LO; t <= VC_TEMP_HI; t++) {
+    String n = spokenNum(t);
+    add(VC_SET_HEAT + t, "set heat to " + n);  add(VC_SET_HEAT + t, "set the heat to " + n);
+    add(VC_SET_AC + t, "set a c to " + n);     add(VC_SET_AC + t, "set the a c to " + n);
+  }
+}
 bool srRunning = false, srPaused = false;
 RTC_NOINIT_ATTR uint32_t crashMagic, crashRun;   // crashes in a row (kept through a reset)
 volatile int voiceEvent = -1;            // set by the SR task: 0 wake, 1 command, 2 timeout
 volatile int voiceCmd = -1, voicePhrase = -1;
+// "Sorry": someone spoke after "Hi ESP" but no command matched. srFill counts loud
+// 32 ms chunks while listening (from 0.5 s after the beep); a timeout with enough of them = speech.
+volatile bool listenArmed = false;
+volatile unsigned long listenFrom = 0;
+volatile int loudChunks = 0;
 uint32_t voiceWakes = 0, voiceCmds = 0, voiceTimeouts = 0;
 unsigned long wakeAmpUntil = 0;
 
@@ -5179,10 +5248,13 @@ esp_err_t srFill(void*, void* out, size_t len, size_t* bytesRead, uint32_t) {
     return ESP_OK;
   }
   i2s.readBytes((char*)in, need);
+  int64_t sq = 0;
   for (int k = 0; k < frames; k++) {
     const int16_t* f = in + k * 6;                       // three 48 kHz stereo frames
     o[k] = (int16_t)(((int)f[0] + f[2] + f[4]) / 3);
+    sq += (int32_t)o[k] * o[k];
   }
+  if (listenArmed && (long)(millis() - listenFrom) > 0 && frames && sqrtf((float)(sq / frames)) > 350) loudChunks++;
   *bytesRead = len;
   return ESP_OK;
 }
@@ -5208,8 +5280,11 @@ void voiceStart() {
   // Wi-Fi power saving off while voice runs: with it on, the radio's wake-up
   // (PHY PLL timer) crashed the Wi-Fi task once voice was running
   WiFi.setSleep(false);
+  voiceBuildCommands();
   esp_err_t e = cn_sr_start(srFill, nullptr, CN_SR_MODE_WAKEWORD,
-                         VOICE_CMDS, N_VOICE_CMDS, srEvent, nullptr);
+                         voiceCmdList.data(), voiceCmdList.size(), srEvent, nullptr);
+  Serial.printf("Voice: %u command phrases\n", (unsigned)voiceCmdList.size());
+  voiceCmdList.clear(); voiceCmdList.shrink_to_fit();   // (MultiNet keeps its own copy)
   srRunning = (e == ESP_OK);
   srPaused = false;
   Serial.println(srRunning ? "Voice: listening for \"Hi ESP\""
@@ -5224,7 +5299,7 @@ void voiceResume() { if (srRunning && srPaused) { cn_sr_resume(); srPaused = fal
 // ---- voice cards: LISTENING after "Hi ESP", then the answer (approved mockup) ----
 // Same layout as the Nest notice (ring + icon, title, two lines, a bar counting
 // down); the time answer has its own: "IT'S", the big time, weekday, date.
-enum { VCARD_NONE, VCARD_LISTEN, VCARD_TIME, VCARD_NEST };
+enum { VCARD_NONE, VCARD_LISTEN, VCARD_TIME, VCARD_NEST, VCARD_RING, VCARD_TEMP, VCARD_DAY };
 int voiceCard = VCARD_NONE;
 unsigned long voiceCardStart = 0, voiceCardMs = 0;
 const unsigned long VCARD_LISTEN_MS = 6000, VCARD_ANSWER_MS = 6000;
@@ -5336,28 +5411,83 @@ void renderVoiceCard() {
         drawFit(d, W / 2, 338, W - 24, true, C_DIM, &fonts::DejaVu24, &fonts::DejaVu18, nullptr);
       }
     }
-  } else {                               // LISTENING or the Nest answer: ring layout
-    NestNotice n;
+  } else if (voiceCard == VCARD_TEMP) {  // INSIDE (Nest) above / beside OUTSIDE (weather)
+    NestState st;
+    WxState w;
+    xSemaphoreTake(nestLock, portMAX_DELAY);
+    st = nest; w = wx;
+    xSemaphoreGive(nestLock);
+    String in = st.valid ? fmtTemp(st.ambientC, st.scaleF) + "*" : String("--");
+    String out = w.valid ? String((int)lroundf(cToShown(w.curC, panelUnitsF()))) + "*" : String("--");
+    frame.setFont(&fonts::DejaVu24);
+    frame.setTextColor(C_DIM);
+    frame.setTextDatum(side ? middle_right : middle_center);
+    frame.drawString(hm, side ? W - 20 : W / 2, side ? 34 : 40);
+    if (side) {
+      drawFit("INSIDE", W / 4, 100, W / 2 - 20, true, C_DIM, &fonts::DejaVu24, &fonts::DejaVu18, nullptr);
+      drawFit(in, W / 4, 178, W / 2 - 20, true, TFT_WHITE, &fonts::DejaVu72, &fonts::DejaVu56, &fonts::DejaVu40);
+      frame.drawFastVLine(W / 2, 90, 130, 0x31A6);
+      drawFit("OUTSIDE", 3 * W / 4, 100, W / 2 - 20, true, C_DIM, &fonts::DejaVu24, &fonts::DejaVu18, nullptr);
+      drawFit(out, 3 * W / 4, 178, W / 2 - 20, true, C_DATE, &fonts::DejaVu72, &fonts::DejaVu56, &fonts::DejaVu40);
+    } else {
+      drawFit("INSIDE", W / 2, 130, W - 24, true, C_DIM, &fonts::DejaVu24, &fonts::DejaVu18, nullptr);
+      drawFit(in, W / 2, 196, W - 24, true, TFT_WHITE, &fonts::DejaVu72, &fonts::DejaVu56, &fonts::DejaVu40);
+      frame.drawFastHLine(60, 250, W - 120, 0x31A6);
+      drawFit("OUTSIDE", W / 2, 300, W - 24, true, C_DIM, &fonts::DejaVu24, &fonts::DejaVu18, nullptr);
+      drawFit(out, W / 2, 366, W - 24, true, C_DATE, &fonts::DejaVu72, &fonts::DejaVu56, &fonts::DejaVu40);
+    }
+  } else if (voiceCard == VCARD_DAY) {   // TODAY IS / weekday / month day / year
+    static const char* DAYU[7] = { "SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY" };
+    static const char* MONF[12] = { "January", "February", "March", "April", "May", "June", "July", "August",
+                                    "September", "October", "November", "December" };
+    drawFit("TODAY IS", W / 2, side ? 60 : 120, W - 24, true, C_DIM, &fonts::DejaVu24, &fonts::DejaVu18, nullptr);
+    if (known) {
+      drawFit(DAYU[t.tm_wday], W / 2, side ? 140 : 210, W - 24, true, C_HOUR, &fonts::DejaVu72, &fonts::DejaVu56, &fonts::DejaVu40);
+      char d[32];
+      if (side) {
+        snprintf(d, sizeof(d), "%s %d, %d", MONF[t.tm_mon], t.tm_mday, t.tm_year + 1900);
+        drawFit(d, W / 2, 230, W - 40, true, C_LABEL, &fonts::DejaVu24, &fonts::DejaVu18, &fonts::DejaVu12);
+      } else {
+        snprintf(d, sizeof(d), "%s %d", MONF[t.tm_mon], t.tm_mday);
+        drawFit(d, W / 2, 296, W - 24, true, C_LABEL, &fonts::DejaVu24, &fonts::DejaVu18, nullptr);
+        snprintf(d, sizeof(d), "%d", t.tm_year + 1900);
+        drawFit(d, W / 2, 336, W - 24, true, C_DIM, &fonts::DejaVu24, &fonts::DejaVu18, nullptr);
+      }
+    }
+  } else {                               // LISTENING, the Nest answer, or a command's ring card
+    VoiceRing n;
     if (voiceCard == VCARD_LISTEN) {
       n.col = n.iconCol = C_DATE;
+      n.icon = 7;
       strlcpy(n.title, "LISTENING", sizeof(n.title));
       strlcpy(n.l2, "What time is it?", sizeof(n.l2));
-      strlcpy(n.l3, "Is the Nest on?", sizeof(n.l3));
-    } else voiceNestText(n);
+      strlcpy(n.l3, "Is the Nest on?", sizeof(n.l3));   // (examples - all commands: see the header)
+    } else if (voiceCard == VCARD_RING) n = vRing;
+    else {
+      NestNotice nn;
+      voiceNestText(nn);
+      strlcpy(n.title, nn.title, sizeof(n.title)); strlcpy(n.l2, nn.l2, sizeof(n.l2)); strlcpy(n.l3, nn.l3, sizeof(n.l3));
+      n.col = nn.col; n.iconCol = nn.iconCol; n.icon = nn.icon;
+    }
     frame.setFont(&fonts::DejaVu24);
     frame.setTextColor(C_DIM);
     frame.setTextDatum(side ? middle_right : middle_center);
     frame.drawString(hm, side ? W - 20 : W / 2, side ? 34 : 40);
     int cx = side ? 120 : W / 2, cy = side ? 160 : 170, r = side ? 70 : 62;
-    frame.fillArc(cx, cy, r, r - 6, 0, 360, n.icon == 5 ? 0x5ACB : n.iconCol);
+    frame.fillArc(cx, cy, r, r - 6, 0, 360, (n.icon == 5 || n.icon == 11) ? 0x5ACB : n.iconCol);
     float sc = side ? 3.2f : 2.8f;
-    switch (voiceCard == VCARD_LISTEN ? 7 : n.icon) {
+    switch (n.icon) {
       case 1: drawFlameGlyph(cx, cy + 2, sc, n.iconCol); break;
       case 2: drawSnowGlyph(cx, cy, sc, n.iconCol); break;
       case 3: drawFlameGlyph(cx - r / 3, cy + 2, sc * 0.6f, C_HEAT); drawSnowGlyph(cx + r / 3, cy, sc * 0.6f, C_COOL); break;
       case 4: drawFit("ECO", cx, cy, r * 3 / 2, true, n.iconCol, &fonts::DejaVu40, &fonts::DejaVu24, nullptr); break;
       case 5: drawFit("OFF", cx, cy, r * 3 / 2, true, n.iconCol, &fonts::DejaVu40, &fonts::DejaVu24, nullptr); break;
+      case 6: drawFit(n.big, cx, cy, r * 3 / 2, true, n.iconCol, &fonts::DejaVu56, &fonts::DejaVu40, &fonts::DejaVu24); break;
       case 7: drawMicGlyph(cx, cy, side ? 0.95f : 0.85f, C_DATE); break;
+      case 8: drawAlarmBell(cx, cy, sc, n.iconCol); break;
+      case 9: drawNoteGlyph(cx, cy, sc, n.iconCol, false); break;
+      case 10: drawWxIcon(cx, cy, r * 3 / 2, n.wxCode, true); break;
+      case 11: drawFit("?", cx, cy, r * 3 / 2, true, n.iconCol, &fonts::DejaVu72, &fonts::DejaVu56, nullptr); break;
     }
     int tx = side ? 230 : W / 2, maxW = side ? W - 242 : W - 24;
     int yT = side ? 140 : 290, y2 = side ? 186 : 336, y3 = side ? 222 : 370;
@@ -5368,6 +5498,233 @@ void renderVoiceCard() {
   frame.fillRect(bx, by, bw, 4, C_PANEL);
   frame.fillRect(bx, by, (int)(bw * left / (voiceCardMs ? voiceCardMs : 1)), 4, C_DIM);
   frame.pushSprite(0, 0);
+}
+
+// ---- voice commands: actions, their cards and spoken answers (approved mockups) ----
+// A "ring card" (icon in a ring, title, two lines) like the Nest card; its content
+// (vRing) is set when the command is heard. Icons: 1 flame, 2 snowflake, 3 both,
+// 4 ECO, 5 OFF, 6 big text, 8 bell, 9 note, 10 weather, 11 question mark.
+
+// Nest commands are sent one after another (leave Eco, set the mode, then the
+// temperature once the thermostat reports the new mode) by nestSeqService().
+struct NestStep { int type; char mode[12]; float c; char waitMode[12]; };
+NestStep nSeq[4];
+int nSeqLen = 0, nSeqPos = 0;
+unsigned long nSeqT = 0;
+void nestSeqAdd(int type, const char* mode, float c = 0, const char* waitMode = "") {
+  if (nSeqLen >= 4) return;
+  NestStep& st = nSeq[nSeqLen++];
+  st.type = type; strlcpy(st.mode, mode, sizeof(st.mode)); st.c = c; strlcpy(st.waitMode, waitMode, sizeof(st.waitMode));
+}
+void nestSeqService() {
+  if (nSeqPos >= nSeqLen || cmdType != 0 || pendingSet) return;
+  NestStep& st = nSeq[nSeqPos];
+  if (st.type == 1) {                    // a set temperature: wait (12 s at most) for the new mode
+    char m[12];
+    xSemaphoreTake(nestLock, portMAX_DELAY);
+    strlcpy(m, nest.mode, sizeof(m));
+    xSemaphoreGive(nestLock);
+    if (st.waitMode[0] && strcmp(m, st.waitMode) && millis() - nSeqT < 12000) return;
+    cmdHeatC = cmdCoolC = st.c;
+  } else strlcpy(cmdMode, st.mode, sizeof(cmdMode));
+  cmdType = st.type;
+  nSeqPos++;
+  nSeqT = millis();
+  Serial.printf("Voice: Nest step %d sent\n", nSeqPos);
+}
+
+int wxDayIndex(bool tomorrow) { return tomorrow ? 1 : 0; }
+
+// voiceAction(): Does what the command asks, fills vRing / the card kind and
+//   speaks the answer. Returns the card kind to show.
+int voiceAction(int id) {
+  vRing = VoiceRing();
+  std::vector<String> v;
+  NestState st;
+  xSemaphoreTake(nestLock, portMAX_DELAY);
+  st = nest;
+  xSemaphoreGive(nestLock);
+  bool f = st.scaleF, eco = !strcmp(st.eco, "MANUAL_ECO");
+  String inside = st.valid ? "Inside " + fmtTemp(st.ambientC, f) + "*" : String("");
+  struct tm t;
+  bool known = nowLocal(t);
+
+  if (id == VC_ALARM_ON || id == VC_ALARM_OFF) {
+    alarmOn = (id == VC_ALARM_ON);
+    saveAlarm();
+    strlcpy(vRing.title, alarmOn ? "ALARM ON" : "ALARM OFF", sizeof(vRing.title));
+    vRing.icon = 8;
+    vRing.col = alarmOn ? C_HOUR : 0xFFFF;
+    vRing.iconCol = alarmOn ? C_HOUR : C_DIM;
+    snprintf(vRing.l2, sizeof(vRing.l2), "%02d:%02d", alarmH, alarmM);
+    if (alarmOn) { v.push_back("alarm_on"); timeClips(v, alarmH, alarmM); }
+    else v.push_back("alarm_off");
+    speakClips("", v);
+    return VCARD_RING;
+  }
+  if (id == VC_CHIME_ON || id == VC_CHIME_OFF) {
+    chimeOn = (id == VC_CHIME_ON);
+    prefs.putBool("chOn", chimeOn);
+    strlcpy(vRing.title, chimeOn ? "CHIME ON" : "CHIME OFF", sizeof(vRing.title));
+    vRing.icon = 9;
+    vRing.col = chimeOn ? C_HOUR : 0xFFFF;
+    vRing.iconCol = chimeOn ? C_HOUR : C_DIM;
+    if (chimeOn) strlcpy(vRing.l2, quietOn ? "Except quiet hours" : "Every hour", sizeof(vRing.l2));
+    v.push_back(chimeOn ? "chime_on" : "chime_off");
+    speakClips("", v);
+    return VCARD_RING;
+  }
+  if (id == VC_TEMP) {
+    WxState w;
+    xSemaphoreTake(nestLock, portMAX_DELAY);
+    w = wx;
+    xSemaphoreGive(nestLock);
+    if (st.valid) { v.push_back("inside"); numClips(v, fmtTemp(st.ambientC, f)); v.push_back(w.valid ? "degrees_c" : "degrees"); }
+    if (w.valid) { v.push_back("outside"); numClips(v, String((int)lroundf(cToShown(w.curC, panelUnitsF())))); v.push_back("degrees"); }
+    if (v.empty()) v.push_back("no_weather");
+    speakClips("", v);
+    return VCARD_TEMP;
+  }
+  if (id == VC_WX_TODAY || id == VC_WX_TOMORROW) {
+    WxState w;
+    xSemaphoreTake(nestLock, portMAX_DELAY);
+    w = wx;
+    xSemaphoreGive(nestLock);
+    int d = wxDayIndex(id == VC_WX_TOMORROW);
+    bool wf = panelUnitsF();
+    strlcpy(vRing.title, id == VC_WX_TOMORROW ? "TOMORROW" : "TODAY", sizeof(vRing.title));
+    vRing.icon = 10;
+    if (!w.valid || w.n <= d) {
+      strlcpy(vRing.l2, "No forecast yet", sizeof(vRing.l2));
+      vRing.iconCol = vRing.col = C_DIM; vRing.icon = 11;
+      v.push_back("no_weather");
+    } else {
+      vRing.wxCode = w.code[d];
+      int g = wxGroup(w.code[d]);
+      vRing.iconCol = g == 0 ? C_SUN : g == 1 ? 0xFE60 : C_CLOUD;
+      strlcpy(vRing.l2, wxText(w.code[d]), sizeof(vRing.l2));
+      int hi = (int)lroundf(cToShown(w.hiC[d], wf)), lo = (int)lroundf(cToShown(w.loC[d], wf));
+      snprintf(vRing.l3, sizeof(vRing.l3), "High %d*  Low %d*", hi, lo);
+      v.push_back(id == VC_WX_TOMORROW ? "tomorrow" : "today");
+      String c = String("c_") + wxText(w.code[d]);
+      c.toLowerCase(); c.replace(", ", "_"); c.replace(" ", "_");
+      v.push_back(c);
+      v.push_back("high"); numClips(v, String(hi));
+      v.push_back("low");  numClips(v, String(lo)); v.push_back("degrees");
+    }
+    speakClips("", v);
+    return VCARD_RING;
+  }
+  if (id == VC_DAY || id == VC_DATE) {
+    static const char* DN[7] = { "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday" };
+    static const char* MN[12] = { "january", "february", "march", "april", "may", "june", "july", "august",
+                                  "september", "october", "november", "december" };
+    if (known) {
+      v.push_back("its");
+      if (id == VC_DAY) v.push_back(String("d_") + DN[t.tm_wday]);
+      else {
+        char b[8];
+        v.push_back(String("m_") + MN[t.tm_mon]);
+        snprintf(b, sizeof(b), "o%02d", t.tm_mday); v.push_back(b);
+        snprintf(b, sizeof(b), "y%d", t.tm_year + 1900); v.push_back(b);
+      }
+      speakClips("", v);
+    }
+    return VCARD_DAY;
+  }
+
+  // ---- the Nest ----
+  if (!nestConfigured() || !st.valid) {
+    strlcpy(vRing.title, "NEST ?", sizeof(vRing.title));
+    vRing.icon = 5; vRing.col = vRing.iconCol = C_DIM;
+    strlcpy(vRing.l2, !nestConfigured() ? "Nest not set up" : "No reading yet", sizeof(vRing.l2));
+    v.push_back(!nestConfigured() ? "nest_not_set" : "nest_unknown");
+    speakClips("", v);
+    return VCARD_RING;
+  }
+  nSeqLen = nSeqPos = 0;
+  nSeqT = millis();
+  strlcpy(vRing.l3, inside.c_str(), sizeof(vRing.l3));
+  bool heatMode = !strcmp(st.mode, "HEAT") || !strcmp(st.mode, "HEATCOOL");
+  bool coolMode = !strcmp(st.mode, "COOL") || !strcmp(st.mode, "HEATCOOL");
+  switch (id) {
+    case VC_HEAT_ON: case VC_AC_ON: {
+      bool heat = id == VC_HEAT_ON;
+      if (eco) nestSeqAdd(3, "OFF");
+      nestSeqAdd(2, heat ? "HEAT" : "COOL");
+      String sp = fmtTemp(heat ? st.heatC : st.coolC, f);
+      strlcpy(vRing.title, heat ? "HEAT ON" : "AC ON", sizeof(vRing.title));
+      vRing.icon = heat ? 1 : 2;
+      vRing.col = vRing.iconCol = heat ? C_HEAT : C_COOL;
+      snprintf(vRing.l2, sizeof(vRing.l2), "Set to %s*", sp.c_str());
+      v.push_back(heat ? "heat_on" : "ac_on"); numClips(v, sp); v.push_back("degrees");
+      break;
+    }
+    case VC_HEAT_OFF: case VC_AC_OFF: {
+      bool heat = id == VC_HEAT_OFF;
+      if (!eco && (heat ? heatMode : coolMode)) {
+        nestSeqAdd(2, "OFF");
+        strlcpy(vRing.title, heat ? "HEAT OFF" : "AC OFF", sizeof(vRing.title));
+        strlcpy(vRing.l2, "Nest is off", sizeof(vRing.l2));
+        v.push_back("nest_turned_off");
+      } else {
+        strlcpy(vRing.title, heat ? "HEAT IS OFF" : "AC IS OFF", sizeof(vRing.title));
+        strlcpy(vRing.l2, "Already off", sizeof(vRing.l2));
+        v.push_back(heat ? "heat_already_off" : "ac_already_off");
+      }
+      vRing.icon = 5; vRing.col = 0xFFFF; vRing.iconCol = C_DIM;
+      break;
+    }
+    case VC_NEST_OFF:
+      if (eco) nestSeqAdd(3, "OFF");
+      nestSeqAdd(2, "OFF");
+      strlcpy(vRing.title, "NEST OFF", sizeof(vRing.title));
+      strlcpy(vRing.l2, "Heating and cooling off", sizeof(vRing.l2));
+      vRing.icon = 5; vRing.col = 0xFFFF; vRing.iconCol = C_DIM;
+      v.push_back("nest_turned_off");
+      break;
+    case VC_ECO_ON:
+      nestSeqAdd(3, "MANUAL_ECO");
+      strlcpy(vRing.title, "ECO ON", sizeof(vRing.title));
+      strlcpy(vRing.l2, "Saving energy", sizeof(vRing.l2));
+      vRing.icon = 4; vRing.col = vRing.iconCol = C_OK;
+      v.push_back("eco_on");
+      break;
+    default:                             // set heat / a c to N (said in F)
+      if ((id >= VC_SET_HEAT + VC_TEMP_LO && id <= VC_SET_HEAT + VC_TEMP_HI) ||
+          (id >= VC_SET_AC + VC_TEMP_LO && id <= VC_SET_AC + VC_TEMP_HI)) {
+        bool heat = id < VC_SET_AC;
+        int deg = id - (heat ? VC_SET_HEAT : VC_SET_AC);
+        float c = (deg - 32) * 5.0f / 9.0f;
+        const char* want = heat ? "HEAT" : "COOL";
+        if (eco) nestSeqAdd(3, "OFF");
+        if (strcmp(st.mode, want)) nestSeqAdd(2, want);
+        nestSeqAdd(1, "", c, want);
+        String sp = fmtTemp(c, f);
+        snprintf(vRing.title, sizeof(vRing.title), "%s SET TO %s*", heat ? "HEAT" : "AC", sp.c_str());
+        snprintf(vRing.big, sizeof(vRing.big), "%s*", sp.c_str());
+        strlcpy(vRing.l2, heat ? "Heat mode" : "Cool mode", sizeof(vRing.l2));
+        vRing.icon = 6;
+        vRing.col = vRing.iconCol = heat ? C_HEAT : C_COOL;
+        v.push_back(heat ? "heat_set_to" : "ac_set_to"); numClips(v, sp); v.push_back("degrees");
+      }
+      break;
+  }
+  speakClips("", v);
+  return VCARD_RING;
+}
+
+// voiceSorry(): Spoke, but nothing matched.
+int voiceSorry() {
+  vRing = VoiceRing();
+  strlcpy(vRing.title, "SORRY", sizeof(vRing.title));
+  strlcpy(vRing.l2, "I don't have the answer", sizeof(vRing.l2));
+  strlcpy(vRing.l3, "to your question", sizeof(vRing.l3));
+  vRing.icon = 11; vRing.col = 0xFFFF; vRing.iconCol = C_DIM;
+  std::vector<String> v;
+  v.push_back("sorry");
+  speakClips("", v);
+  return VCARD_RING;
 }
 
 // voiceService(): Called every loop(): beep + LISTENING card on "Hi ESP", the answer
@@ -5383,6 +5740,9 @@ void voiceService() {
     if (ev == 0) {
       voiceWakes++;
       Serial.println("Voice: \"Hi ESP\" heard - listening for a question");
+      loudChunks = 0;
+      listenFrom = millis() + 500;       // (not the beep)
+      listenArmed = true;
       voiceCardShow(VCARD_LISTEN, VCARD_LISTEN_MS);
       if (!alarmRinging && !chimeActive && !micAmp && !previewAmpUntil) {
         setAlarmVolume(max(chimeVol, 30));
@@ -5392,14 +5752,22 @@ void voiceService() {
       }
     } else if (ev == 1) {
       voiceCmds++;
+      listenArmed = false;
       // (only the command is reliable: MultiNet numbers the phrases in its own order)
-      Out.printf("Voice: heard a %s question\n", voiceCmd == VC_TIME ? "TIME" : voiceCmd == VC_NEST ? "NEST" : "?");
+      Out.printf("Voice: heard command %d\n", voiceCmd);
       if (voiceCmd == VC_TIME) { voiceCardShow(VCARD_TIME, VCARD_ANSWER_MS); speakTime(); }
       else if (voiceCmd == VC_NEST) { voiceCardShow(VCARD_NEST, VCARD_ANSWER_MS); speakNest(); }
+      else { int k = voiceAction(voiceCmd); voiceCardShow(k, VCARD_ANSWER_MS); }
     } else {
       voiceTimeouts++;
-      Serial.println("Voice: no question heard (timeout)");
-      voiceCardEnd();
+      listenArmed = false;
+      if (loudChunks >= 5) {             // speech, but no command matched
+        Serial.printf("Voice: no command matched (%d loud chunks) - sorry\n", loudChunks);
+        voiceCardShow(voiceSorry(), 5000);
+      } else {
+        Serial.println("Voice: no question heard (timeout)");
+        voiceCardEnd();
+      }
     }
   }
   if (voiceCard) {                       // card timing + live redraw (time, Nest, bar)
@@ -5407,6 +5775,7 @@ void voiceService() {
     if (alarmRinging || sleeping || millis() - voiceCardStart >= voiceCardMs) voiceCardEnd();
     else if (millis() - lastCard >= 100) { lastCard = millis(); renderVoiceCard(); }
   }
+  nestSeqService();                      // voice Nest commands, one step at a time
   if (wakeAmpUntil && millis() > wakeAmpUntil && !wakeBeep) {
     wakeAmpUntil = 0;
     if (!alarmRinging && !chimeActive && !micAmp) ampOn(false);
