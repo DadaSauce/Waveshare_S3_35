@@ -186,7 +186,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.6.2"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.6.3"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -5810,7 +5810,9 @@ void setup() {
   configTzTime(TZ_INFO, NTP1, NTP2);
   if (wifiOn) wifiStart(); else WiFi.mode(WIFI_OFF);
   if (btOn) bleStart();
-  xTaskCreatePinnedToCore(nestTask, "nest", 12288, nullptr, 1, nullptr, 0);
+  // priority 0 = the idle task's: an HTTPS sign-in (its memory in PSRAM since 1.3.2) can
+  // keep the CPU busy for seconds; at priority 1 it starved IDLE0 -> task watchdog reset
+  xTaskCreatePinnedToCore(nestTask, "nest", 12288, nullptr, 0, nullptr, 0);
   struct tm tb;                          // no chime just for powering up at hh:00
   if (nowLocal(tb)) lastChimeKey = tb.tm_yday * 24L + tb.tm_hour;
   updateClock(true);
