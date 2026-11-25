@@ -71,7 +71,72 @@ PHRASES = {
     "auto_between": "auto mode, between",
     "nest_unknown": "I don't have a reading from the Nest yet.",
     "nest_not_set": "The Nest isn't set up.",
+    # voice commands (ClockNest 1.7)
+    "alarm_on": "Alarm on, set for",
+    "alarm_off": "Alarm off.",
+    "chime_on": "Chime on.",
+    "chime_off": "Chime off.",
+    "heat_on": "Heat on, set to",
+    "ac_on": "A C on, set to",
+    "heat_set_to": "Heat set to",
+    "ac_set_to": "A C set to",
+    "heat_already_off": "The heat is already off.",
+    "ac_already_off": "The A C is already off.",
+    "nest_turned_off": "Nest off.",
+    "eco_on": "Eco on.",
+    "inside": "Inside it's",
+    "outside": "outside",
+    "degrees_c": "degrees,",
+    "minus": "minus",
+    "today": "Today,",
+    "tomorrow": "Tomorrow,",
+    "high": "high",
+    "low": "low",
+    "no_weather": "I don't have the weather yet.",
+    "sorry": "Sorry, I don't have the answer to your question.",
 }
+
+DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August",
+          "September", "October", "November", "December"]
+ORD = ["", "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
+       "tenth", "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth", "sixteenth",
+       "seventeenth", "eighteenth", "nineteenth", "twentieth"]
+# weather conditions as ClockNest shows them (wxText); file name = c_ + lower case, spaces and
+# commas -> _ (e.g. "Storm, hail" -> c_storm_hail)
+CONDITIONS = ["Clear", "Mostly clear", "Partly cloudy", "Overcast", "Fog", "Drizzle",
+              "Freezing drizzle", "Light rain", "Rain", "Heavy rain", "Freezing rain",
+              "Light snow", "Snow", "Heavy snow", "Snow grains", "Showers", "Snow showers",
+              "Thunderstorm", "Storm, hail"]
+
+
+def ordinal(n):
+    """1-31: first ... thirty-first."""
+    if n <= 20:
+        return ORD[n]
+    t, o = divmod(n, 10)
+    if o == 0:
+        return {2: "twentieth", 3: "thirtieth"}[t]
+    return TENS[t] + "-" + ORD[o]
+
+
+def cond_name(c):
+    return "c_" + c.lower().replace(", ", "_").replace(" ", "_")
+
+
+def calendar_clips():
+    out = {}
+    for i, d in enumerate(DAYS):
+        out["d_" + d.lower()] = d + "."
+    for i, m in enumerate(MONTHS):
+        out["m_" + m.lower()] = m
+    for n in range(1, 32):
+        out["o%02d" % n] = ordinal(n) + ","
+    for y in range(2025, 2041):
+        out["y%d" % y] = "twenty " + words(y - 2000) + "."
+    for c in CONDITIONS:
+        out[cond_name(c)] = c + ","
+    return out
 
 
 def time_text(h, m):
@@ -127,6 +192,7 @@ def main():
     clips = dict(PHRASES)
     for n in range(100):
         clips["n%02d" % n] = words(n)
+    clips.update(calendar_clips())
     if a.sentences:
         clips.update(sentences())
 
