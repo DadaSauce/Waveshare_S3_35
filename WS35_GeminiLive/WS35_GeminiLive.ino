@@ -27,6 +27,7 @@
     vol <0-100> | gain <0-10> (mic, 3 dB steps) | boost <0-7> (6 dB steps)
     mic (2 s level test) | tone (speaker test)
     ask <text>             (a typed question, answered out loud)
+    nest                   (read the thermostat now - tests the Nest link without Gemini)
     status | bye (close the Gemini session) | help
 
   AUDIO PATH (same codec set-up as ClockNest):
@@ -39,13 +40,23 @@
   activityStart and activityEnd (no automatic voice detection), the 24 kHz
   reply audio is played as it arrives, and both sides' words are printed.
   The session closes after 2 minutes unused; the next press opens a new one.
+
+  NEST (function calling): Gemini is told about three functions -
+  get_thermostat, set_thermostat_mode, set_temperature. When a question needs
+  one ("is the heat on?", "set it to 70", "turn on eco"), Gemini sends a
+  toolCall, the board runs it against Google's Smart Device Management API
+  and sends the result back, and Gemini says the answer. The Nest sign-in is
+  the one ClockNest saved on the board (nest_auth.py) - nothing to set up here.
+  Temperatures are in the thermostat's own unit (F or C).
   =============================================================================
 */
-#define GL_VERSION "0.1.0"
+#define GL_VERSION "0.2.0"
 
 #include <Wire.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
 #include <Preferences.h>
 #include <time.h>
 #include "ESP_I2S.h"
@@ -69,7 +80,9 @@ const char* GEM_PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeServic
 const char* SYSTEM_PROMPT =
   "You are a friendly assistant living in a small gadget on the user's desk. "
   "You speak through a small speaker, so keep answers short and conversational: one to three "
-  "sentences unless the user asks for more. Do not use lists or markdown.";
+  "sentences unless the user asks for more. Do not use lists or markdown. "
+  "You can read and control the home's Nest thermostat with your functions; say temperatures "
+  "as whole numbers in the thermostat's unit. When asked to change it, do it, then confirm briefly.";
 const uint32_t SESSION_IDLE_MS = 120000;        // close the session after 2 min unused
 const uint32_t MAX_TALK_MS = 30000;             // one question: at most 30 s
 
@@ -101,6 +114,8 @@ String heardText, saidText;                     // transcriptions of the current
 uint32_t askedAt = 0;                           // end of the question (to time the first answer audio)
 
 enum State { IDLE, TALKING, WAITING };
+// the thermostat as read from Google (types up here: the IDE puts function declarations above)
+struct NestNow { float ambC, heatC, coolC; int hum; String mode, eco, hvac; bool unitF; };
 State state = IDLE;
 
 // ============================================================ I2C (main task only)
@@ -295,6 +310,182 @@ bool wsSend(const uint8_t* data, size_t len, uint8_t op = 0x1) {
 }
 bool wsSendText(const String& s) { return wsSend((const uint8_t*)s.c_str(), s.length()); }
 
+// ============================================================ NEST (Google SDM API)
+// The sign-in ClockNest saved (Preferences "clocknest": nProj, nCli, nSec, nRef).
+String nestProject, nestClient, nestSecret, nestRefresh;
+String accessToken, deviceName;
+uint32_t tokenExpiresAt = 0;
+
+bool nestReady() { return nestProject.length() && nestClient.length() && nestSecret.length() && nestRefresh.length(); }
+
+void nestLoadCreds() {
+  Preferences cn;
+  if (!cn.begin("clocknest", true)) return;
+  nestProject = cn.getString("nProj", ""); nestClient  = cn.getString("nCli", "");
+  nestSecret  = cn.getString("nSec", "");  nestRefresh = cn.getString("nRef", "");
+  cn.end();
+}
+
+const char* TOOLS_JSON =
+  "\"tools\":[{\"functionDeclarations\":["
+  "{\"name\":\"get_thermostat\",\"description\":\"Reads the home's Nest thermostat: room temperature, "
+    "humidity, mode, eco, whether it is heating or cooling right now, and the target temperature(s). "
+    "Temperatures are in the thermostat's unit (given as 'unit').\"},"
+  "{\"name\":\"set_thermostat_mode\",\"description\":\"Sets the thermostat mode. HEAT, COOL, HEATCOOL "
+    "(keep between two targets), OFF, or ECO (energy-saving eco temperatures; any other mode turns eco off).\","
+    "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"mode\":{\"type\":\"STRING\","
+    "\"enum\":[\"HEAT\",\"COOL\",\"HEATCOOL\",\"OFF\",\"ECO\"]}},\"required\":[\"mode\"]}},"
+  "{\"name\":\"set_temperature\",\"description\":\"Sets the target temperature in the thermostat's unit. "
+    "In HEAT mode give heat, in COOL mode give cool, in HEATCOOL give both. Turns eco off if it was on.\","
+    "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"heat\":{\"type\":\"NUMBER\"},"
+    "\"cool\":{\"type\":\"NUMBER\"}}}}"
+  "]}]";
+
+int httpsRequest(const String& url, const char* method, const String& body, const char* type, bool auth, String& reply) {
+  WiFiClientSecure client;
+  client.setCACert(GOOGLE_ROOT_CAS);
+  HTTPClient http;
+  http.setTimeout(10000);
+  if (!http.begin(client, url)) return -1;
+  if (auth) http.addHeader("Authorization", "Bearer " + accessToken);
+  if (type) http.addHeader("Content-Type", type);
+  int code = !strcmp(method, "GET") ? http.GET() : http.POST(body);
+  reply = code > 0 ? http.getString() : String();
+  http.end();
+  return code;
+}
+
+// a 1-hour access token from the long-lived refresh token (kept until 5 min before it ends)
+String nestToken() {
+  if (accessToken.length() && (int32_t)(tokenExpiresAt - millis()) > 300000) return "";
+  String reply;
+  int code = httpsRequest("https://www.googleapis.com/oauth2/v4/token", "POST",
+    "client_id=" + nestClient + "&client_secret=" + nestSecret + "&refresh_token=" + nestRefresh +
+    "&grant_type=refresh_token", "application/x-www-form-urlencoded", false, reply);
+  if (code != 200) return String("Nest sign-in failed (") + code + (code == 400 ? ") - rerun nest_auth.py for ClockNest" : ")");
+  JsonDocument d;
+  if (deserializeJson(d, reply)) return "Nest sign-in: bad reply";
+  accessToken = d["access_token"].as<String>();
+  tokenExpiresAt = millis() + (uint32_t)(d["expires_in"] | 3599) * 1000UL;
+  return "";
+}
+
+
+float toUnit(float c, bool f) { return f ? c * 9 / 5 + 32 : c; }
+float toC(float v, bool f) { return f ? (v - 32) * 5 / 9 : v; }
+
+// reads the first thermostat; "" = ok, else the reason it failed
+String nestRead(NestNow& n) {
+  if (!nestReady()) return "the Nest isn't set up on this board (sign in with ClockNest first)";
+  String e = nestToken(); if (e.length()) return e;
+  String reply;
+  int code = httpsRequest("https://smartdevicemanagement.googleapis.com/v1/enterprises/" + nestProject + "/devices",
+                          "GET", "", nullptr, true, reply);
+  if (code == 401) { accessToken = ""; return "Nest sign-in expired, try again"; }
+  if (code != 200) return String("Nest read failed (") + code + ")";
+  JsonDocument d;
+  if (deserializeJson(d, reply)) return "bad reply from Google";
+  for (JsonObject dev : d["devices"].as<JsonArray>()) {
+    if (strcmp(dev["type"] | "", "sdm.devices.types.THERMOSTAT")) continue;
+    JsonObject t = dev["traits"];
+    n.ambC  = t["sdm.devices.traits.Temperature"]["ambientTemperatureCelsius"] | 0.0f;
+    n.hum   = t["sdm.devices.traits.Humidity"]["ambientHumidityPercent"] | -1;
+    n.mode  = t["sdm.devices.traits.ThermostatMode"]["mode"] | "";
+    n.eco   = t["sdm.devices.traits.ThermostatEco"]["mode"] | "OFF";
+    n.hvac  = t["sdm.devices.traits.ThermostatHvac"]["status"] | "OFF";
+    n.heatC = t["sdm.devices.traits.ThermostatTemperatureSetpoint"]["heatCelsius"] | 0.0f;
+    n.coolC = t["sdm.devices.traits.ThermostatTemperatureSetpoint"]["coolCelsius"] | 0.0f;
+    n.unitF = strcmp(t["sdm.devices.traits.Settings"]["temperatureScale"] | "FAHRENHEIT", "CELSIUS") != 0;
+    deviceName = dev["name"].as<String>();
+    return "";
+  }
+  return "no thermostat found in the Nest project";
+}
+
+String nestCommand(const String& cmd, const String& params) {
+  String reply;
+  int code = httpsRequest("https://smartdevicemanagement.googleapis.com/v1/" + deviceName + ":executeCommand", "POST",
+                          "{\"command\":\"sdm.devices.commands." + cmd + "\",\"params\":" + params + "}",
+                          "application/json", true, reply);
+  if (code == 200) return "";
+  JsonDocument d; const char* msg = "";
+  if (!deserializeJson(d, reply)) msg = d["error"]["message"] | "";
+  return String("the thermostat refused (") + code + ") " + msg;
+}
+
+// the thermostat as JSON for Gemini
+void nestToJson(const NestNow& n, JsonObject o) {
+  char b[8];
+  auto r = [&](float c) { snprintf(b, sizeof(b), "%.0f", toUnit(c, n.unitF)); return atoi(b); };
+  o["unit"] = n.unitF ? "F" : "C";
+  o["room_temperature"] = r(n.ambC);
+  if (n.hum >= 0) o["humidity_percent"] = n.hum;
+  o["mode"] = n.mode;
+  o["eco"] = n.eco != "OFF";
+  o["running_now"] = n.hvac;                       // HEATING, COOLING or OFF
+  if (n.eco == "OFF") {
+    if (n.mode == "HEAT" || n.mode == "HEATCOOL") o["heat_target"] = r(n.heatC);
+    if (n.mode == "COOL" || n.mode == "HEATCOOL") o["cool_target"] = r(n.coolC);
+  }
+}
+
+// runs one function Gemini asked for; fills 'out' with the result (or "error")
+void runTool(const String& name, JsonObject args, JsonObject out) {
+  NestNow n;
+  String e = nestRead(n);
+  if (e.length()) { out["error"] = e; return; }
+  if (name == "get_thermostat") { nestToJson(n, out); return; }
+  if (name == "set_thermostat_mode") {
+    String m = args["mode"] | ""; m.toUpperCase();
+    if (m == "ECO") e = nestCommand("ThermostatEco.SetMode", "{\"mode\":\"MANUAL_ECO\"}");
+    else if (m == "HEAT" || m == "COOL" || m == "HEATCOOL" || m == "OFF") {
+      if (n.eco != "OFF") e = nestCommand("ThermostatEco.SetMode", "{\"mode\":\"OFF\"}");
+      if (!e.length()) e = nestCommand("ThermostatMode.SetMode", "{\"mode\":\"" + m + "\"}");
+    } else e = "unknown mode " + m;
+  } else if (name == "set_temperature") {
+    bool hasH = !args["heat"].isNull(), hasC = !args["cool"].isNull();
+    float h = toC(args["heat"] | 0.0f, n.unitF), c = toC(args["cool"] | 0.0f, n.unitF);
+    if (n.eco != "OFF") e = nestCommand("ThermostatEco.SetMode", "{\"mode\":\"OFF\"}");
+    char p[80];
+    if (e.length()) {}
+    else if (n.mode == "HEAT" && hasH) { snprintf(p, sizeof(p), "{\"heatCelsius\":%.2f}", h); e = nestCommand("ThermostatTemperatureSetpoint.SetHeat", p); }
+    else if (n.mode == "COOL" && hasC) { snprintf(p, sizeof(p), "{\"coolCelsius\":%.2f}", c); e = nestCommand("ThermostatTemperatureSetpoint.SetCool", p); }
+    else if (n.mode == "HEATCOOL" && (hasH || hasC)) {
+      snprintf(p, sizeof(p), "{\"heatCelsius\":%.2f,\"coolCelsius\":%.2f}", hasH ? h : n.heatC, hasC ? c : n.coolC);
+      e = nestCommand("ThermostatTemperatureSetpoint.SetRange", p);
+    } else if (n.mode == "OFF") e = "the thermostat is off - set a mode first";
+    else e = "give " + String(n.mode == "HEAT" ? "heat" : n.mode == "COOL" ? "cool" : "heat and cool") + " for mode " + n.mode;
+  } else e = "unknown function " + name;
+  if (e.length()) { out["error"] = e; return; }
+  delay(800);                                      // let Google catch up, then report the new state
+  if (nestRead(n).length() == 0) nestToJson(n, out);
+  out["done"] = true;
+}
+
+// a toolCall from Gemini: run each function, send all the answers back in one toolResponse
+void handleToolCall(const char* m) {
+  JsonDocument in;
+  if (deserializeJson(in, m)) { Serial.println("gemini: unreadable toolCall"); return; }
+  JsonDocument resp;
+  JsonArray rs = resp["toolResponse"]["functionResponses"].to<JsonArray>();
+  for (JsonObject fc : in["toolCall"]["functionCalls"].as<JsonArray>()) {
+    String name = fc["name"] | "";
+    Serial.printf("  (nest: %s", name.c_str());
+    if (fc["args"].size()) { String a; serializeJson(fc["args"], a); Serial.printf(" %s", a.c_str()); }
+    Serial.println(")");
+    JsonObject r = rs.add<JsonObject>();
+    if (!fc["id"].isNull()) r["id"] = fc["id"];
+    r["name"] = name;
+    JsonObject out = r["response"].to<JsonObject>();
+    uint32_t t0 = millis();
+    runTool(name, fc["args"].as<JsonObject>(), out);
+    String o; serializeJson(out, o);
+    Serial.printf("  (-> %s, %lu ms)\n", o.c_str(), millis() - t0);
+  }
+  String s; serializeJson(resp, s);
+  wsSendText(s);
+}
+
 bool wsConnect() {
   if (apiKey.isEmpty()) { Serial.println("gemini: no API key - \"key <your key>\" first"); return false; }
   if (WiFi.status() != WL_CONNECTED) { Serial.println("gemini: no Wi-Fi"); return false; }
@@ -331,12 +522,13 @@ bool wsConnect() {
     "\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]},"
     "\"systemInstruction\":{\"parts\":[{\"text\":\"" + SYSTEM_PROMPT + "\"}]},"
     "\"realtimeInputConfig\":{\"automaticActivityDetection\":{\"disabled\":true}},"
-    "\"inputAudioTranscription\":{},\"outputAudioTranscription\":{}}}";
+    "\"inputAudioTranscription\":{},\"outputAudioTranscription\":{}" + String(nestReady() ? String(",") + TOOLS_JSON : String("")) + "}}";
   if (!wsSendText(setup)) return false;
   Serial.printf("gemini: connected in %lu ms, setting up %s\n", millis() - t0, modelName.c_str());
   lastUse = millis();
   return true;
 }
+
 
 // ---- incoming messages (JSON, scanned by hand: no big JSON document in RAM) ----
 // copies the JSON string that starts at the quote 'q' into 'out'; returns the end
@@ -370,6 +562,7 @@ void collectText(const char* m, const char* field, String& into) {
 
 void handleMessage(char* m) {
   if (strstr(m, "\"setupComplete\"")) { setupDone = true; Serial.println("gemini: ready"); }
+  if (strstr(m, "\"toolCall\"")) { handleToolCall(m); return; }
   char* p = m;
   while ((p = strstr(p, "\"inlineData\""))) {              // reply audio, base64
     char* d = strstr(p, "\"data\"");
@@ -545,6 +738,7 @@ void printStatus() {
                 modelName.c_str(), wsOpen ? (setupDone ? "open" : "setting up") : "closed");
   Serial.printf("audio:  %s, vol %d, mic gain %d (%d dB), boost %d (%d dB)\n", audioOk ? "ok" : "NOT RUNNING",
                 volPct, micGain, micGain * 3, micBoost, micBoost * 6);
+  Serial.printf("nest:   %s\n", nestReady() ? "signed in (ClockNest's sign-in)" : "not set up - sign in with ClockNest first");
   Serial.printf("memory: internal %u free, PSRAM %u free\n",
                 heap_caps_get_free_size(MALLOC_CAP_INTERNAL), heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }
@@ -553,6 +747,7 @@ void printHelp() {
   Serial.println("hold BOOT (or touch the screen) and talk; let go for the answer (again = cut it off)");
   Serial.println("wifi:   ssid <name> | pass <password> | pass (open network) | wifi");
   Serial.println("gemini: key <API key> | model <name> | ask <text> | bye");
+  Serial.println("nest:   nest (read it now; ask Gemini to read or change it)");
   Serial.println("audio:  vol <0-100> | gain <0-10> | boost <0-7> | mic | tone");
   Serial.println("other:  status | help");
 }
@@ -594,6 +789,11 @@ void handleCommand(String raw) {
   } else if (in == "mic") micTest();
   else if (in == "tone") { tone440(); Serial.println("audio: 1 s of 440 Hz"); }
   else if (in.startsWith("ask ")) ask(raw.substring(4));
+  else if (in == "nest") {
+    NestNow n; String e = nestRead(n);
+    if (e.length()) Serial.println("nest: " + e);
+    else { JsonDocument d; nestToJson(n, d.to<JsonObject>()); String o; serializeJson(d, o); Serial.println("nest: " + o); }
+  }
   else if (in == "bye") wsClose("bye");
   else if (in == "status") printStatus();
   else printHelp();
@@ -635,6 +835,8 @@ void setup() {
     }
   }
 
+  nestLoadCreds();
+  Serial.println(nestReady() ? "nest: using ClockNest's sign-in" : "nest: no sign-in on this board (ClockNest's nest_auth.py) - Nest functions off");
   wifiStart();
   if (apiKey.isEmpty()) Serial.println("gemini: no API key yet - \"key <your key>\" (Google AI Studio)");
   printHelp();
