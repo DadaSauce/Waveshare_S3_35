@@ -7,7 +7,8 @@
 | `ClockNest/Python/nest_auth.py` | Mac helper for the one-time Google (Nest) sign-in |
 | `ClockNest/ClockNest_Setup_Guide.pdf` | Full setup guide |
 | `ClockNest/ESP32-audioI2S-master.zip` | Audio library (Waveshare's copy, v3.3.0) |
+| `WS35_GeminiLive` | Experiment: push-to-talk voice chat with Gemini Live (hold BOOT or touch the screen), using the board's own mic and speaker; Serial Monitor only |
 | `WS35_JumpHour` | Earlier landscape jump-hour clock |
 | `WS35_LGFX_Test`, `WS35_Test` | Display bring-up tests |
 
-No secrets are stored in this repo: Wi-Fi and Nest credentials live in the board's flash, and the Google `client_secret_*.json` is git-ignored.
+No secrets are stored in this repo: Wi-Fi and Nest credentials (and the Gemini API key) live in the board's flash, and the Google `client_secret_*.json` is git-ignored.

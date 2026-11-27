@@ -1,0 +1,662 @@
+/*
+  =============================================================================
+   WS35_GeminiLive - experiment: push-to-talk voice chat with Gemini Live
+   on the Waveshare ESP32-S3-Touch-LCD-3.5 (its own mic + speaker)
+  =============================================================================
+  A test bench for the Desk Assistant's Gemini code, on a board whose audio
+  already works (ClockNest). Serial Monitor only: the screen stays dark (a
+  status screen comes later, after a mockup).
+
+  BOARD:  esp32 core 3.3.12 -> "ESP32S3 Dev Module", with
+            USB CDC On Boot: Enabled      (Serial over the USB-C port, 115200)
+            Flash Size: 16MB              PSRAM: OPI PSRAM
+            Partition Scheme: 16M Flash (3MB APP/9.9MB FATFS)
+          (not the "ClockNest SR" scheme - that one wants a voice model file.
+           Settings live in the same place in both, so ClockNest's settings
+           are still there when you flash ClockNest back.)
+
+  TALK:   hold BOOT (or keep a finger anywhere on the screen) and talk; let go
+          and the answer comes out of the speaker. Pressing again while it
+          talks cuts it off and starts your next question.
+
+  Serial commands (secrets are stored on the board, never in the sketch or git):
+    ssid <name> | pass <password> | pass (open network) | wifi
+       (no network set? it uses the one ClockNest saved)
+    key <Gemini API key>   (Google AI Studio; never echoed)
+    model <name>           (default gemini-3.8-live)
+    vol <0-100> | gain <0-10> (mic, 3 dB steps) | boost <0-7> (6 dB steps)
+    mic (2 s level test) | tone (speaker test)
+    ask <text>             (a typed question, answered out loud)
+    status | bye (close the Gemini session) | help
+
+  AUDIO PATH (same codec set-up as ClockNest):
+    ES8311 codec on one I2S port at 48 kHz stereo (BCLK 13, LRCK 15, DOUT 16,
+    DIN 14, MCLK 12), speaker amp on I/O-expander pin P7.
+    mic:  48 kHz -> 16 kHz (average of 3) -> base64 -> Gemini
+    reply: Gemini's 24 kHz -> PSRAM ring -> doubled to 48 kHz -> speaker
+
+  GEMINI: one secure WebSocket (WSS) to the Live API. Mic audio goes between
+  activityStart and activityEnd (no automatic voice detection), the 24 kHz
+  reply audio is played as it arrives, and both sides' words are printed.
+  The session closes after 2 minutes unused; the next press opens a new one.
+  =============================================================================
+*/
+#define GL_VERSION "0.1.0"
+
+#include <Wire.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <Preferences.h>
+#include <time.h>
+#include "ESP_I2S.h"
+#include "esp_heap_caps.h"
+#include "esp_random.h"
+#include "mbedtls/platform.h"     // TLS memory in PSRAM
+#include "mbedtls/base64.h"
+#include "google_roots.h"         // Google Trust Services roots (public certificates)
+
+// ---- board ----
+const int PIN_SDA = 8, PIN_SCL = 7;
+const int PIN_TALK = 0;                         // BOOT button, low when pressed
+const int PIN_BACKLIGHT = 6;
+const uint8_t EXP_ADDR = 0x20;                  // TCA9554 I/O expander (P7 = speaker amp)
+const uint8_t TOUCH_ADDR = 0x38;                // FT6336
+const uint8_t CODEC_ADDR = 0x18;                // ES8311
+
+// ---- Gemini Live ----
+const char* GEM_HOST = "generativelanguage.googleapis.com";
+const char* GEM_PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=";
+const char* SYSTEM_PROMPT =
+  "You are a friendly assistant living in a small gadget on the user's desk. "
+  "You speak through a small speaker, so keep answers short and conversational: one to three "
+  "sentences unless the user asks for more. Do not use lists or markdown.";
+const uint32_t SESSION_IDLE_MS = 120000;        // close the session after 2 min unused
+const uint32_t MAX_TALK_MS = 30000;             // one question: at most 30 s
+
+// ---- settings (Preferences "gemlive") ----
+Preferences prefs;
+String wifiSsid, wifiPass, apiKey, modelName;
+int volPct = 85, micGain = 10, micBoost = 5;
+
+// ---- audio ----
+I2SClass i2s;
+const int I2S_RATE = 48000;                     // codec clock as in ClockNest (MCLK 256 x 48 kHz)
+const int SPK_RATE = 24000;                     // Gemini's reply audio
+const size_t RING_SAMPLES = SPK_RATE * 40;      // 40 s of reply audio (PSRAM)
+int16_t* ring = nullptr;
+volatile uint32_t ringHead = 0, ringTail = 0;   // head: written by loop, tail: by the audio task
+volatile bool replyDone = true;                 // the model finished its turn (play what's left)
+volatile bool playing = false;
+bool audioOk = false, ampIsOn = false;
+uint32_t lastSound = 0;                         // last time anything was playing (amp off 1.5 s later)
+
+// ---- WebSocket ----
+WiFiClientSecure tls;
+bool wsOpen = false, setupDone = false;
+uint32_t lastUse = 0;
+uint8_t* txBuf = nullptr;  size_t txCap = 0;    // outgoing frame (PSRAM)
+char* msgBuf = nullptr;    size_t msgCap = 0, msgLen = 0;   // incoming message (PSRAM)
+uint8_t* pcmTmp = nullptr; size_t pcmCap = 0;   // decoded reply audio (PSRAM)
+String heardText, saidText;                     // transcriptions of the current turn
+uint32_t askedAt = 0;                           // end of the question (to time the first answer audio)
+
+enum State { IDLE, TALKING, WAITING };
+State state = IDLE;
+
+// ============================================================ I2C (main task only)
+void i2cWrite(uint8_t a, uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(a); Wire.write(reg); Wire.write(val); Wire.endTransmission();
+}
+int i2cRead(uint8_t a, uint8_t reg, uint8_t* buf, int n) {
+  Wire.beginTransmission(a); Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return 0;
+  int got = Wire.requestFrom((int)a, n);
+  for (int i = 0; i < got; i++) buf[i] = Wire.read();
+  return got;
+}
+uint8_t codecRead(uint8_t reg) { uint8_t v = 0; i2cRead(CODEC_ADDR, reg, &v, 1); return v; }
+
+uint8_t expOut = 0x7F;                          // all high except P7 (amp off); P0 high = camera off
+void expanderInit() {
+  i2cWrite(EXP_ADDR, 1, expOut);
+  i2cWrite(EXP_ADDR, 3, 0b01110100);            // P0,P1,P3,P7 outputs
+}
+void ampOn(bool on) {
+  if (on == ampIsOn) return;
+  ampIsOn = on;
+  if (on) expOut |= (1 << 7); else expOut &= ~(1 << 7);
+  i2cWrite(EXP_ADDR, 1, expOut);
+}
+
+bool touched() {                                // any finger on the screen
+  uint8_t n = 0;
+  return i2cRead(TOUCH_ADDR, 0x02, &n, 1) == 1 && (n & 0x0F) >= 1 && (n & 0x0F) <= 2;
+}
+bool talkHeld() { return digitalRead(PIN_TALK) == LOW || touched(); }
+
+// ============================================================ ES8311 codec
+// Same register sequence as ClockNest (ratio-based clocks: MCLK = 256 x rate).
+bool codecInit() {
+  Wire.beginTransmission(CODEC_ADDR);
+  if (Wire.endTransmission() != 0) return false;
+  i2cWrite(CODEC_ADDR, 0x00, 0x1F); delay(20);     // reset
+  i2cWrite(CODEC_ADDR, 0x00, 0x00);
+  i2cWrite(CODEC_ADDR, 0x00, 0x80);                // power on
+  i2cWrite(CODEC_ADDR, 0x01, 0x3F);                // all clocks on
+  i2cWrite(CODEC_ADDR, 0x06, codecRead(0x06) & ~(1 << 5));
+  i2cWrite(CODEC_ADDR, 0x02, codecRead(0x02) & 0x07);
+  i2cWrite(CODEC_ADDR, 0x03, 0x10);
+  i2cWrite(CODEC_ADDR, 0x04, 0x10);
+  i2cWrite(CODEC_ADDR, 0x05, 0x00);
+  i2cWrite(CODEC_ADDR, 0x06, (codecRead(0x06) & 0xE0) | (4 - 1));
+  i2cWrite(CODEC_ADDR, 0x07, codecRead(0x07) & 0xC0);
+  i2cWrite(CODEC_ADDR, 0x08, 0xFF);
+  i2cWrite(CODEC_ADDR, 0x09, codecRead(0x09) | (3 << 2));   // 16-bit in
+  i2cWrite(CODEC_ADDR, 0x0A, codecRead(0x0A) | (3 << 2));   // 16-bit out
+  i2cWrite(CODEC_ADDR, 0x0D, 0x01);                // analog power
+  i2cWrite(CODEC_ADDR, 0x0E, 0x02);
+  i2cWrite(CODEC_ADDR, 0x12, 0x00);                // DAC on
+  i2cWrite(CODEC_ADDR, 0x13, 0x10);                // output driver on
+  i2cWrite(CODEC_ADDR, 0x1C, 0x6A);
+  i2cWrite(CODEC_ADDR, 0x37, 0x08);
+  i2cWrite(CODEC_ADDR, 0x17, 0xBF);                // ADC volume 0 dB
+  return true;
+}
+
+// volume %: 0 = mute, 10..100 % = -40 dB .. +6 dB (0xBF is 0 dB) - as ClockNest
+void setVolume(int pct) {
+  int reg = 0;
+  if (pct > 0) {
+    float db = -40.0f + (max(pct, 10) - 10) * 46.0f / 90.0f;
+    reg = constrain((int)lroundf(0xBF + 2 * db), 0, 0xFF);
+  }
+  i2cWrite(CODEC_ADDR, 0x32, reg);
+}
+
+// mic: analogue PGA (reg 0x14, 0-10 = 0-30 dB) + digital boost (reg 0x16, 0-7 = 0-42 dB)
+void setMicGain() {
+  i2cWrite(CODEC_ADDR, 0x14, 0x10 | (uint8_t)constrain(micGain, 0, 10));
+  i2cWrite(CODEC_ADDR, 0x16, (uint8_t)constrain(micBoost, 0, 7));
+}
+
+// ============================================================ reply audio
+void* tlsCalloc(size_t n, size_t sz) {          // HTTPS memory: PSRAM first
+  void* p = heap_caps_calloc(n, sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return p ? p : heap_caps_calloc(n, sz, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+bool ensureBuf(void** buf, size_t* cap, size_t need) {   // grow a PSRAM buffer
+  if (need <= *cap) return true;
+  size_t n = need + need / 2 + 1024;
+  void* p = heap_caps_realloc(*buf, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!p) return false;
+  *buf = p; *cap = n; return true;
+}
+
+uint32_t ringCount() { return (ringHead + RING_SAMPLES - ringTail) % RING_SAMPLES; }
+
+void ringPush(const int16_t* s, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    uint32_t next = (ringHead + 1) % RING_SAMPLES;
+    if (next == ringTail) return;               // full: drop the rest
+    ring[ringHead] = s[i];
+    ringHead = next;
+  }
+}
+
+void ringFlush() { ringTail = ringHead; playing = false; }
+
+// Writes 10 ms blocks to the codec all the time (silence when there is nothing to
+// say), so it always waits on the I2S DMA and never spins. 24 kHz mono in, 48 kHz
+// stereo out: each sample, then the halfway point to the next one.
+void audioTask(void*) {
+  const int N = I2S_RATE / 100;                 // 480 output frames = 10 ms
+  static int16_t out[N * 2];
+  int16_t prev = 0;
+  for (;;) {
+    uint32_t have = ringCount();
+    if (!playing && have > 0 && (have >= SPK_RATE / 4 || replyDone)) playing = true;   // 250 ms buffered
+    if (playing && have == 0) playing = false;
+    for (int i = 0; i < N; i += 2) {
+      int16_t s = 0;
+      if (playing && ringTail != ringHead) { s = ring[ringTail]; ringTail = (ringTail + 1) % RING_SAMPLES; }
+      int16_t mid = (int16_t)(((int32_t)prev + s) / 2);
+      out[2 * i] = out[2 * i + 1] = mid;        // halfway from the last sample
+      out[2 * i + 2] = out[2 * i + 3] = s;
+      prev = s;
+    }
+    i2s.write((uint8_t*)out, sizeof(out));
+  }
+}
+
+// ============================================================ microphone
+// Reads n samples at 16 kHz into pcm (from 3n frames at 48 kHz, left slot - the
+// codec puts the mic on both); returns the peak.
+int32_t dcAcc = 0;
+int readMic(int16_t* pcm, int n) {
+  static int16_t raw[1600 * 3 * 2];             // up to 100 ms of 48 kHz stereo
+  if (n > 1600) n = 1600;
+  int frames = i2s.readBytes((char*)raw, n * 3 * 4) / 4;
+  int got = frames / 3, peak = 0;
+  for (int i = 0; i < got; i++) {
+    int32_t s = ((int32_t)raw[6 * i] + raw[6 * i + 2] + raw[6 * i + 4]) / 3;   // average 3 = simple low-pass
+    dcAcc += s - (dcAcc >> 10);                 // slow DC filter
+    s -= dcAcc >> 10;
+    s = constrain(s, -32768, 32767);
+    pcm[i] = s;
+    if (abs(s) > peak) peak = abs(s);
+  }
+  for (int i = got; i < n; i++) pcm[i] = 0;
+  return peak;
+}
+
+void micDropOld() {                             // throw away what the mic heard before now
+  static int16_t junk[480 * 2];
+  for (int i = 0; i < 10; i++) i2s.readBytes((char*)junk, sizeof(junk));
+}
+
+// ============================================================ WebSocket (RFC 6455, client side)
+bool readExact(uint8_t* b, size_t n, uint32_t toMs = 5000) {
+  size_t got = 0; uint32_t t0 = millis();
+  while (got < n) {
+    int r = tls.read(b + got, n - got);
+    if (r > 0) { got += r; t0 = millis(); continue; }
+    if (!tls.connected() || millis() - t0 > toMs) return false;
+    delay(1);
+  }
+  return true;
+}
+
+void wsClose(const char* why) {
+  if (wsOpen) Serial.printf("gemini: session closed (%s)\n", why);
+  tls.stop(); wsOpen = false; setupDone = false; msgLen = 0;
+  if (state != TALKING) state = IDLE;
+}
+
+bool wsSend(const uint8_t* data, size_t len, uint8_t op = 0x1) {
+  if (!wsOpen) return false;
+  if (!ensureBuf((void**)&txBuf, &txCap, len + 14)) return false;
+  size_t h = 0;
+  txBuf[h++] = 0x80 | op;
+  if (len < 126) txBuf[h++] = 0x80 | len;
+  else if (len < 65536) { txBuf[h++] = 0x80 | 126; txBuf[h++] = len >> 8; txBuf[h++] = len & 0xFF; }
+  else { txBuf[h++] = 0x80 | 127; for (int i = 7; i >= 0; i--) txBuf[h++] = (uint8_t)((uint64_t)len >> (8 * i)); }
+  uint8_t mask[4]; uint32_t m = esp_random(); memcpy(mask, &m, 4);
+  memcpy(txBuf + h, mask, 4); h += 4;
+  for (size_t i = 0; i < len; i++) txBuf[h + i] = data[i] ^ mask[i & 3];
+  size_t total = h + len, sent = 0; uint32_t t0 = millis();
+  while (sent < total) {
+    size_t w = tls.write(txBuf + sent, total - sent);
+    if (w > 0) { sent += w; t0 = millis(); continue; }
+    if (!tls.connected() || millis() - t0 > 5000) { wsClose("send failed"); return false; }
+    delay(1);
+  }
+  return true;
+}
+bool wsSendText(const String& s) { return wsSend((const uint8_t*)s.c_str(), s.length()); }
+
+bool wsConnect() {
+  if (apiKey.isEmpty()) { Serial.println("gemini: no API key - \"key <your key>\" first"); return false; }
+  if (WiFi.status() != WL_CONNECTED) { Serial.println("gemini: no Wi-Fi"); return false; }
+  tls.stop();
+  tls.setCACert(GOOGLE_ROOT_CAS);
+  tls.setHandshakeTimeout(15);
+  uint32_t t0 = millis();
+  if (!tls.connect(GEM_HOST, 443)) { Serial.println("gemini: can't connect (TLS)"); return false; }
+  uint8_t k[16]; for (int i = 0; i < 16; i += 4) { uint32_t r = esp_random(); memcpy(k + i, &r, 4); }
+  unsigned char key64[32]; size_t kl = 0;
+  mbedtls_base64_encode(key64, sizeof(key64), &kl, k, 16); key64[kl] = 0;
+  String req = String("GET ") + GEM_PATH + apiKey + " HTTP/1.1\r\nHost: " + GEM_HOST +
+               "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + (char*)key64 +
+               "\r\nSec-WebSocket-Version: 13\r\n\r\n";
+  tls.print(req);
+  String status; bool first = true; String line;            // read the HTTP answer's headers
+  uint32_t t1 = millis();
+  while (millis() - t1 < 8000) {
+    int c = tls.read();
+    if (c < 0) { if (!tls.connected()) break; delay(1); continue; }
+    if (c == '\n') {
+      line.trim();
+      if (first) { status = line; first = false; }
+      if (line.isEmpty()) break;
+      line = "";
+    } else line += (char)c;
+  }
+  if (status.indexOf(" 101") < 0) {
+    Serial.printf("gemini: refused: %s\n", status.length() ? status.c_str() : "(no answer)");
+    tls.stop(); return false;
+  }
+  wsOpen = true; setupDone = false; msgLen = 0;
+  String setup = String("{\"setup\":{\"model\":\"models/") + modelName + "\","
+    "\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]},"
+    "\"systemInstruction\":{\"parts\":[{\"text\":\"" + SYSTEM_PROMPT + "\"}]},"
+    "\"realtimeInputConfig\":{\"automaticActivityDetection\":{\"disabled\":true}},"
+    "\"inputAudioTranscription\":{},\"outputAudioTranscription\":{}}}";
+  if (!wsSendText(setup)) return false;
+  Serial.printf("gemini: connected in %lu ms, setting up %s\n", millis() - t0, modelName.c_str());
+  lastUse = millis();
+  return true;
+}
+
+// ---- incoming messages (JSON, scanned by hand: no big JSON document in RAM) ----
+// copies the JSON string that starts at the quote 'q' into 'out'; returns the end
+const char* jsonString(const char* q, String& out) {
+  const char* p = q + 1;
+  while (*p && *p != '"') {
+    if (*p == '\\' && p[1]) {
+      p++;
+      switch (*p) {
+        case 'n': out += ' '; break;
+        case 't': out += ' '; break;
+        case 'u': out += '?'; p += 4; break;     // (no accents on a serial log)
+        default: out += *p;
+      }
+    } else out += *p;
+    p++;
+  }
+  return p;
+}
+
+void collectText(const char* m, const char* field, String& into) {
+  const char* p = m;
+  while ((p = strstr(p, field))) {
+    const char* t = strstr(p, "\"text\"");
+    if (!t) return;
+    const char* q = strchr(t + 6, '"');
+    if (!q) return;
+    p = jsonString(q, into);
+  }
+}
+
+void handleMessage(char* m) {
+  if (strstr(m, "\"setupComplete\"")) { setupDone = true; Serial.println("gemini: ready"); }
+  char* p = m;
+  while ((p = strstr(p, "\"inlineData\""))) {              // reply audio, base64
+    char* d = strstr(p, "\"data\"");
+    if (!d) break;
+    char* q = strchr(d + 6, '"');
+    if (!q) break;
+    q++;
+    char* e = strchr(q, '"');
+    if (!e) break;
+    size_t L = 0;
+    for (char* s = q; s < e; s++) if (*s != '\\') q[L++] = *s;   // (in case "/" comes escaped)
+    if (ensureBuf((void**)&pcmTmp, &pcmCap, L * 3 / 4 + 4)) {
+      size_t olen = 0;
+      if (mbedtls_base64_decode(pcmTmp, pcmCap, &olen, (const unsigned char*)q, L) == 0) {
+        if (askedAt) { Serial.printf("  (first answer audio after %lu ms)\n", millis() - askedAt); askedAt = 0; }
+        ringPush((const int16_t*)pcmTmp, olen / 2);
+        replyDone = false;
+      }
+    }
+    p = e + 1;
+  }
+  collectText(m, "\"inputTranscription\"", heardText);
+  collectText(m, "\"outputTranscription\"", saidText);
+  if (strstr(m, "\"interrupted\"")) ringFlush();
+  if (strstr(m, "\"turnComplete\"")) {
+    replyDone = true;
+    heardText.trim(); saidText.trim();
+    if (heardText.length()) Serial.printf("you:    %s\n", heardText.c_str());
+    if (saidText.length())  Serial.printf("gemini: %s\n", saidText.c_str());
+    heardText = ""; saidText = "";
+    if (state == WAITING) state = IDLE;
+  }
+  if (strstr(m, "\"goAway\"")) Serial.println("gemini: the server will end this session soon");
+}
+
+void wsPoll() {
+  if (!wsOpen) return;
+  if (!tls.connected()) { wsClose("connection lost"); return; }
+  while (wsOpen && tls.available() >= 2) {
+    uint8_t h[2];
+    if (!readExact(h, 2)) { wsClose("read failed"); return; }
+    bool fin = h[0] & 0x80; uint8_t op = h[0] & 0x0F;
+    uint64_t len = h[1] & 0x7F;
+    if (len == 126) { uint8_t b[2]; if (!readExact(b, 2)) { wsClose("read failed"); return; } len = (b[0] << 8) | b[1]; }
+    else if (len == 127) { uint8_t b[8]; if (!readExact(b, 8)) { wsClose("read failed"); return; }
+      len = 0; for (int i = 0; i < 8; i++) len = (len << 8) | b[i]; }
+    uint8_t mk[4] = {0}; bool masked = h[1] & 0x80;
+    if (masked && !readExact(mk, 4)) { wsClose("read failed"); return; }
+    if (op >= 0x8) {                                         // control frame (<= 125 bytes)
+      uint8_t c[128]; size_t n = len > 125 ? 125 : len;
+      if (!readExact(c, n)) { wsClose("read failed"); return; }
+      c[n] = 0;
+      if (op == 0x9) wsSend(c, n, 0xA);                      // ping -> pong
+      else if (op == 0x8) {                                  // close: code + reason
+        int code = n >= 2 ? (c[0] << 8) | c[1] : 0;
+        String why = n > 2 ? String((const char*)c + 2) : String("");
+        Serial.printf("gemini: closed by the server (%d) %s\n", code, why.c_str());
+        wsClose("server");
+      }
+      continue;
+    }
+    if (len > 4 * 1024 * 1024 || !ensureBuf((void**)&msgBuf, &msgCap, msgLen + len + 1)) {
+      wsClose("message too big"); return;
+    }
+    if (!readExact((uint8_t*)msgBuf + msgLen, len)) { wsClose("read failed"); return; }
+    if (masked) for (size_t i = 0; i < len; i++) msgBuf[msgLen + i] ^= mk[i & 3];
+    msgLen += len;
+    if (fin) { msgBuf[msgLen] = 0; handleMessage(msgBuf); msgLen = 0; }
+  }
+}
+
+bool ensureSession() {
+  if (wsOpen && setupDone) return true;
+  if (!wsOpen && !wsConnect()) return false;
+  uint32_t t0 = millis();
+  while (wsOpen && !setupDone && millis() - t0 < 8000) { wsPoll(); delay(2); }
+  if (!setupDone) { Serial.println("gemini: setup didn't complete"); wsClose("setup"); return false; }
+  return true;
+}
+
+// ============================================================ talking
+void sendAudioChunk(const int16_t* pcm, int n) {
+  static String js;
+  static unsigned char b64[4400];
+  size_t ol = 0;
+  mbedtls_base64_encode(b64, sizeof(b64), &ol, (const unsigned char*)pcm, n * 2);
+  b64[ol] = 0;
+  js = "{\"realtimeInput\":{\"audio\":{\"data\":\"";
+  js += (const char*)b64;
+  js += "\",\"mimeType\":\"audio/pcm;rate=16000\"}}}";
+  wsSendText(js);
+}
+
+void talk() {                                      // BOOT / screen held: stream the mic until let go
+  ringFlush(); replyDone = true;                   // cut off the answer if one was playing
+  Serial.println("listening... (let go when you're done)");
+  if (!ensureSession()) { while (talkHeld()) delay(10); return; }
+  wsSendText("{\"realtimeInput\":{\"activityStart\":{}}}");
+  heardText = ""; saidText = "";
+  state = TALKING;
+  micDropOld();
+  static int16_t pcm[1600];                        // 100 ms at 16 kHz
+  uint32_t t0 = millis(); int peak = 0;
+  while (talkHeld() && wsOpen && millis() - t0 < MAX_TALK_MS) {
+    peak = max(peak, readMic(pcm, 1600));
+    sendAudioChunk(pcm, 1600);
+    wsPoll();
+  }
+  wsSendText("{\"realtimeInput\":{\"activityEnd\":{}}}");
+  askedAt = millis();
+  Serial.printf("thinking... (%.1f s of audio, peak %d)\n", (millis() - t0) / 1000.0, peak);
+  if (peak < 300) Serial.println("  (very quiet - try \"gain\" / \"boost\", or the \"mic\" test)");
+  state = WAITING; lastUse = millis();
+  while (talkHeld()) delay(10);
+}
+
+void ask(const String& text) {                     // a typed question
+  if (!ensureSession()) return;
+  ringFlush();
+  String t = text; t.replace("\\", "\\\\"); t.replace("\"", "\\\"");
+  wsSendText(String("{\"clientContent\":{\"turns\":[{\"role\":\"user\",\"parts\":[{\"text\":\"") + t + "\"}]}],\"turnComplete\":true}}");
+  askedAt = millis();
+  Serial.println("thinking...");
+  state = WAITING; lastUse = millis();
+}
+
+// ============================================================ Wi-Fi, commands, setup
+void wifiStart() {
+  String ssid = wifiSsid, pass = wifiPass;
+  if (ssid.isEmpty()) {                            // none of our own: borrow ClockNest's
+    Preferences cn;
+    if (cn.begin("clocknest", true)) { ssid = cn.getString("ssid", ""); pass = cn.getString("pass", ""); cn.end(); }
+    if (ssid.length()) Serial.println("wifi: using the network ClockNest saved");
+  }
+  if (ssid.isEmpty()) { Serial.println("wifi: no network - \"ssid <name>\" then \"pass <password>\""); return; }
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);                            // power saving adds latency and audio dropouts
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  Serial.printf("wifi: connecting to \"%s\"", ssid.c_str());
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) { delay(250); Serial.print('.'); }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf(" ok, %s (%d dBm)\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
+  } else Serial.println(" failed (\"wifi\" retries)");
+}
+
+void tone440() {
+  ringFlush();
+  for (int i = 0; i < SPK_RATE; i++) { int16_t s = (int16_t)(8000 * sinf(2 * PI * 440 * i / SPK_RATE)); ringPush(&s, 1); }
+  replyDone = true;
+}
+
+void micTest() {
+  Serial.println("mic: 2 s - say something");
+  micDropOld();
+  static int16_t pcm[1600];
+  int peak = 0; double sum = 0; int n = 0;
+  for (int k = 0; k < 20; k++) {
+    peak = max(peak, readMic(pcm, 1600));
+    for (int i = 0; i < 1600; i++) { sum += (double)pcm[i] * pcm[i]; n++; }
+  }
+  Serial.printf("mic: peak %d, rms %d (speech should peak around 3000-20000; gain %d, boost %d)\n",
+                peak, (int)sqrt(sum / n), micGain, micBoost);
+}
+
+void printStatus() {
+  Serial.printf("WS35_GeminiLive %s\n", GL_VERSION);
+  Serial.printf("wifi:   %s", WiFi.status() == WL_CONNECTED ? "connected" : "not connected");
+  if (WiFi.status() == WL_CONNECTED) Serial.printf(" to \"%s\", %s, %d dBm", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
+  Serial.println();
+  Serial.printf("gemini: key %s, model %s, session %s\n", apiKey.isEmpty() ? "not set" : "set",
+                modelName.c_str(), wsOpen ? (setupDone ? "open" : "setting up") : "closed");
+  Serial.printf("audio:  %s, vol %d, mic gain %d (%d dB), boost %d (%d dB)\n", audioOk ? "ok" : "NOT RUNNING",
+                volPct, micGain, micGain * 3, micBoost, micBoost * 6);
+  Serial.printf("memory: internal %u free, PSRAM %u free\n",
+                heap_caps_get_free_size(MALLOC_CAP_INTERNAL), heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
+void printHelp() {
+  Serial.println("hold BOOT (or touch the screen) and talk; let go for the answer (again = cut it off)");
+  Serial.println("wifi:   ssid <name> | pass <password> | pass (open network) | wifi");
+  Serial.println("gemini: key <API key> | model <name> | ask <text> | bye");
+  Serial.println("audio:  vol <0-100> | gain <0-10> | boost <0-7> | mic | tone");
+  Serial.println("other:  status | help");
+}
+
+void handleCommand(String raw) {
+  raw.trim();
+  String in = raw; in.toLowerCase();
+  if (in.isEmpty()) return;
+  if (in.startsWith("ssid ")) {
+    wifiSsid = raw.substring(5); wifiSsid.trim(); prefs.putString("ssid", wifiSsid);
+    Serial.printf("wifi: network \"%s\" saved - now \"pass <password>\" (just \"pass\" for an open network)\n", wifiSsid.c_str());
+  } else if (in == "pass" || in.startsWith("pass ")) {
+    wifiPass = in == "pass" ? String("") : raw.substring(5); wifiPass.trim();
+    prefs.putString("pass", wifiPass);
+    Serial.println(wifiPass.length() ? "wifi: password saved" : "wifi: open network (no password)");
+    WiFi.disconnect(true); wifiStart();
+  } else if (in == "wifi") {
+    WiFi.disconnect(true); wifiStart();
+  } else if (in.startsWith("key ")) {
+    apiKey = raw.substring(4); apiKey.trim(); prefs.putString("key", apiKey);
+    Serial.println("gemini: API key saved (it stays on the board)");
+    wsClose("new key");
+  } else if (in.startsWith("model ")) {
+    modelName = raw.substring(6); modelName.trim(); prefs.putString("model", modelName);
+    Serial.printf("gemini: model %s (from the next session)\n", modelName.c_str());
+    wsClose("new model");
+  } else if (in.startsWith("vol ")) {
+    volPct = constrain(raw.substring(4).toInt(), 0, 100); prefs.putInt("vol", volPct);
+    setVolume(volPct);
+    Serial.printf("audio: volume %d\n", volPct);
+  } else if (in.startsWith("gain ")) {
+    micGain = constrain(raw.substring(5).toInt(), 0, 10); prefs.putInt("gain", micGain);
+    setMicGain();
+    Serial.printf("audio: mic gain %d (%d dB)\n", micGain, micGain * 3);
+  } else if (in.startsWith("boost ")) {
+    micBoost = constrain(raw.substring(6).toInt(), 0, 7); prefs.putInt("boost", micBoost);
+    setMicGain();
+    Serial.printf("audio: mic boost %d (%d dB)\n", micBoost, micBoost * 6);
+  } else if (in == "mic") micTest();
+  else if (in == "tone") { tone440(); Serial.println("audio: 1 s of 440 Hz"); }
+  else if (in.startsWith("ask ")) ask(raw.substring(4));
+  else if (in == "bye") wsClose("bye");
+  else if (in == "status") printStatus();
+  else printHelp();
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1500);                                     // (time for the USB serial port to appear)
+  Serial.printf("\nWS35_GeminiLive %s\n", GL_VERSION);
+  if (!psramFound()) Serial.println("!! no PSRAM - set Tools > PSRAM to \"OPI PSRAM\"");
+  mbedtls_platform_set_calloc_free(tlsCalloc, free);
+  pinMode(PIN_TALK, INPUT_PULLUP);
+  pinMode(PIN_BACKLIGHT, OUTPUT); digitalWrite(PIN_BACKLIGHT, LOW);   // screen stays dark
+
+  prefs.begin("gemlive", false);
+  wifiSsid  = prefs.getString("ssid", "");
+  wifiPass  = prefs.getString("pass", "");
+  apiKey    = prefs.getString("key", "");
+  modelName = prefs.getString("model", "gemini-3.8-live");
+  volPct    = prefs.getInt("vol", 85);
+  micGain   = prefs.getInt("gain", 10);
+  micBoost  = prefs.getInt("boost", 5);
+
+  ring = (int16_t*)heap_caps_malloc(RING_SAMPLES * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!ring) { Serial.println("!! no memory for the audio buffer"); for (;;) delay(1000); }
+
+  Wire.begin(PIN_SDA, PIN_SCL, 400000);
+  expanderInit();
+  if (!codecInit()) Serial.println("!! audio codec (ES8311) not found");
+  else {
+    i2s.setPins(13 /*BCLK*/, 15 /*LRCK*/, 16 /*DOUT -> codec*/, 14 /*DIN <- codec*/, 12 /*MCLK*/);
+    if (!i2s.begin(I2S_MODE_STD, I2S_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO))
+      Serial.println("!! I2S start failed");
+    else {
+      audioOk = true;
+      setVolume(volPct);
+      setMicGain();
+      xTaskCreatePinnedToCore(audioTask, "audio", 4096, nullptr, 5, nullptr, 0);
+    }
+  }
+
+  wifiStart();
+  if (apiKey.isEmpty()) Serial.println("gemini: no API key yet - \"key <your key>\" (Google AI Studio)");
+  printHelp();
+}
+
+void loop() {
+  static String line;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') { if (line.length()) handleCommand(line); line = ""; }
+    else if (line.length() < 300) line += c;
+  }
+  if (audioOk && talkHeld()) {
+    delay(20);
+    if (talkHeld()) talk();
+  }
+  wsPoll();
+  // speaker amp: on while there is something to play, off 1.5 s after it ends
+  bool sound = playing || ringCount() > 0;
+  if (sound) { lastSound = millis(); ampOn(true); }
+  else if (ampIsOn && millis() - lastSound > 1500) ampOn(false);
+  if (wsOpen && sound) lastUse = millis();
+  if (wsOpen && state == IDLE && millis() - lastUse > SESSION_IDLE_MS) wsClose("idle");
+  delay(2);
+}
