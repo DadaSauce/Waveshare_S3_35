@@ -24,6 +24,7 @@
        (no network set? it uses the one ClockNest saved)
     key <Gemini API key>   (Google AI Studio; never echoed)
     model <name>           (default gemini-3.8-live)
+    lang <language>        (the language it answers in; default English)
     vol <0-100> | gain <0-10> (mic, 3 dB steps) | boost <0-7> (6 dB steps)
     mic (2 s level test) | tone (speaker test)
     ask <text>             (a typed question, answered out loud)
@@ -51,7 +52,7 @@
   Temperatures are in the thermostat's own unit (F or C).
   =============================================================================
 */
-#define GL_VERSION "0.2.2"
+#define GL_VERSION "0.2.3"
 
 #include <Wire.h>
 #include <WiFi.h>
@@ -89,7 +90,7 @@ const uint32_t MAX_TALK_MS = 30000;             // one question: at most 30 s
 
 // ---- settings (Preferences "gemlive") ----
 Preferences prefs;
-String wifiSsid, wifiPass, apiKey, modelName;
+String wifiSsid, wifiPass, apiKey, modelName, language;
 int volPct = 85, micGain = 10, micBoost = 5;
 
 // ---- audio ----
@@ -523,7 +524,9 @@ bool wsConnect() {
   wsOpen = true; setupDone = false; msgLen = 0;
   String setup = String("{\"setup\":{\"model\":\"models/") + modelName + "\","
     "\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]},"
-    "\"systemInstruction\":{\"parts\":[{\"text\":\"" + SYSTEM_PROMPT + "\"}]},"
+    "\"systemInstruction\":{\"parts\":[{\"text\":\"" + SYSTEM_PROMPT +
+      " RESPOND IN " + language + ". YOU MUST RESPOND UNMISTAKABLY IN " + language +
+      ", from the very first word, whatever language the audio seems to be in.\"}]},"
     "\"realtimeInputConfig\":{\"automaticActivityDetection\":{\"disabled\":true}},"
     "\"inputAudioTranscription\":{},\"outputAudioTranscription\":{}" + String(nestReady() ? String(",") + TOOLS_JSON : String("")) + "}}";
   if (!wsSendText(setup)) return false;
@@ -543,7 +546,22 @@ const char* jsonString(const char* q, String& out) {
       switch (*p) {
         case 'n': out += ' '; break;
         case 't': out += ' '; break;
-        case 'u': out += '?'; p += 4; break;     // (no accents on a serial log)
+        case 'u': {                              // \uXXXX -> UTF-8 (accents, emoji)
+          uint32_t c = strtoul(String(p + 1).substring(0, 4).c_str(), nullptr, 16);
+          p += 4;
+          if (c >= 0xD800 && c < 0xDC00 && p[1] == '\\' && p[2] == 'u') {   // surrogate pair
+            uint32_t lo = strtoul(String(p + 3).substring(0, 4).c_str(), nullptr, 16);
+            c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+            p += 6;
+          }
+          char u[5] = {0};
+          if (c < 0x80) u[0] = c;
+          else if (c < 0x800) { u[0] = 0xC0 | (c >> 6); u[1] = 0x80 | (c & 0x3F); }
+          else if (c < 0x10000) { u[0] = 0xE0 | (c >> 12); u[1] = 0x80 | ((c >> 6) & 0x3F); u[2] = 0x80 | (c & 0x3F); }
+          else { u[0] = 0xF0 | (c >> 18); u[1] = 0x80 | ((c >> 12) & 0x3F); u[2] = 0x80 | ((c >> 6) & 0x3F); u[3] = 0x80 | (c & 0x3F); }
+          out += u;
+          break;
+        }
         default: out += *p;
       }
     } else out += *p;
@@ -770,8 +788,8 @@ void printStatus() {
   Serial.printf("wifi:   %s", WiFi.status() == WL_CONNECTED ? "connected" : "not connected");
   if (WiFi.status() == WL_CONNECTED) Serial.printf(" to \"%s\", %s, %d dBm", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
   Serial.println();
-  Serial.printf("gemini: key %s, model %s, session %s\n", apiKey.isEmpty() ? "not set" : "set",
-                modelName.c_str(), wsOpen ? (setupDone ? "open" : "setting up") : "closed");
+  Serial.printf("gemini: key %s, model %s, language %s, session %s\n", apiKey.isEmpty() ? "not set" : "set",
+                modelName.c_str(), language.c_str(), wsOpen ? (setupDone ? "open" : "setting up") : "closed");
   Serial.printf("audio:  %s, vol %d, mic gain %d (%d dB), boost %d (%d dB)\n", audioOk ? "ok" : "NOT RUNNING",
                 volPct, micGain, micGain * 3, micBoost, micBoost * 6);
   Serial.printf("nest:   %s\n", nestReady() ? "signed in (ClockNest's sign-in)" : "not set up - sign in with ClockNest first");
@@ -782,7 +800,7 @@ void printStatus() {
 void printHelp() {
   Serial.println("hold BOOT (or touch the screen) and talk; let go for the answer (again = cut it off)");
   Serial.println("wifi:   ssid <name> | pass <password> | pass (open network) | wifi");
-  Serial.println("gemini: key <API key> | model <name> | ask <text> | bye");
+  Serial.println("gemini: key <API key> | model <name> | lang <language> | ask <text> | bye");
   Serial.println("nest:   nest (read it now; ask Gemini to read or change it)");
   Serial.println("audio:  vol <0-100> | gain <0-10> | boost <0-7> | mic | tone");
   Serial.println("other:  status | raw (show Gemini's messages) | help");
@@ -810,6 +828,10 @@ void handleCommand(String raw) {
     modelName = raw.substring(6); modelName.trim(); prefs.putString("model", modelName);
     Serial.printf("gemini: model %s (from the next session)\n", modelName.c_str());
     wsClose("new model");
+  } else if (in.startsWith("lang ")) {
+    language = raw.substring(5); language.trim(); prefs.putString("lang", language);
+    Serial.printf("gemini: answers in %s (from the next session)\n", language.c_str());
+    wsClose("new language");
   } else if (in.startsWith("vol ")) {
     volPct = constrain(raw.substring(4).toInt(), 0, 100); prefs.putInt("vol", volPct);
     setVolume(volPct);
@@ -854,6 +876,7 @@ void setup() {
   wifiPass  = prefs.getString("pass", "");
   apiKey    = prefs.getString("key", "");
   modelName = prefs.getString("model", "gemini-3.8-live");
+  language  = prefs.getString("lang", "English");
   volPct    = prefs.getInt("vol", 85);
   micGain   = prefs.getInt("gain", 10);
   micBoost  = prefs.getInt("boost", 5);
