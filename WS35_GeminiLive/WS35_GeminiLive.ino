@@ -50,7 +50,7 @@
   Temperatures are in the thermostat's own unit (F or C).
   =============================================================================
 */
-#define GL_VERSION "0.2.0"
+#define GL_VERSION "0.2.1"
 
 #include <Wire.h>
 #include <WiFi.h>
@@ -111,6 +111,7 @@ uint8_t* txBuf = nullptr;  size_t txCap = 0;    // outgoing frame (PSRAM)
 char* msgBuf = nullptr;    size_t msgCap = 0, msgLen = 0;   // incoming message (PSRAM)
 uint8_t* pcmTmp = nullptr; size_t pcmCap = 0;   // decoded reply audio (PSRAM)
 String heardText, saidText;                     // transcriptions of the current turn
+bool saidOpen = false;                          // the "gemini:" line is being written as words arrive
 uint32_t askedAt = 0;                           // end of the question (to time the first answer audio)
 
 enum State { IDLE, TALKING, WAITING };
@@ -549,6 +550,8 @@ const char* jsonString(const char* q, String& out) {
   return p;
 }
 
+void endSaid() { if (saidOpen) { Serial.println(); saidOpen = false; } }   // finish the "gemini:" line
+
 void collectText(const char* m, const char* field, String& into) {
   const char* p = m;
   while ((p = strstr(p, field))) {
@@ -562,7 +565,7 @@ void collectText(const char* m, const char* field, String& into) {
 
 void handleMessage(char* m) {
   if (strstr(m, "\"setupComplete\"")) { setupDone = true; Serial.println("gemini: ready"); }
-  if (strstr(m, "\"toolCall\"")) { handleToolCall(m); return; }
+  if (strstr(m, "\"toolCall\"")) { endSaid(); handleToolCall(m); return; }
   char* p = m;
   while ((p = strstr(p, "\"inlineData\""))) {              // reply audio, base64
     char* d = strstr(p, "\"data\"");
@@ -577,7 +580,7 @@ void handleMessage(char* m) {
     if (ensureBuf((void**)&pcmTmp, &pcmCap, L * 3 / 4 + 4)) {
       size_t olen = 0;
       if (mbedtls_base64_decode(pcmTmp, pcmCap, &olen, (const unsigned char*)q, L) == 0) {
-        if (askedAt) { Serial.printf("  (first answer audio after %lu ms)\n", millis() - askedAt); askedAt = 0; }
+        if (askedAt) { endSaid(); Serial.printf("  (first answer audio after %lu ms)\n", millis() - askedAt); askedAt = 0; }
         ringPush((const int16_t*)pcmTmp, olen / 2);
         replyDone = false;
       }
@@ -585,13 +588,25 @@ void handleMessage(char* m) {
     p = e + 1;
   }
   collectText(m, "\"inputTranscription\"", heardText);
+  // the answer's words are printed as they arrive (what you heard so far, first)
+  size_t had = saidText.length();
   collectText(m, "\"outputTranscription\"", saidText);
+  if (saidText.length() > had) {
+    if (!saidOpen) {
+      heardText.trim();
+      if (heardText.length()) { Serial.printf("you:    %s\n", heardText.c_str()); heardText = ""; }
+      Serial.print("gemini: ");
+      saidOpen = true;
+      String first = saidText.substring(had); first.trim();   // (no leading space)
+      Serial.print(first);
+    } else Serial.print(saidText.substring(had));
+  }
   if (strstr(m, "\"interrupted\"")) ringFlush();
   if (strstr(m, "\"turnComplete\"")) {
     replyDone = true;
-    heardText.trim(); saidText.trim();
+    endSaid();
+    heardText.trim();
     if (heardText.length()) Serial.printf("you:    %s\n", heardText.c_str());
-    if (saidText.length())  Serial.printf("gemini: %s\n", saidText.c_str());
     heardText = ""; saidText = "";
     if (state == WAITING) state = IDLE;
   }
@@ -661,6 +676,7 @@ void talk() {                                      // BOOT / screen held: stream
   Serial.println("listening... (let go when you're done)");
   if (!ensureSession()) { while (talkHeld()) delay(10); return; }
   wsSendText("{\"realtimeInput\":{\"activityStart\":{}}}");
+  endSaid();
   heardText = ""; saidText = "";
   state = TALKING;
   micDropOld();
@@ -682,6 +698,7 @@ void talk() {                                      // BOOT / screen held: stream
 void ask(const String& text) {                     // a typed question
   if (!ensureSession()) return;
   ringFlush();
+  endSaid(); heardText = ""; saidText = "";
   String t = text; t.replace("\\", "\\\\"); t.replace("\"", "\\\"");
   wsSendText(String("{\"clientContent\":{\"turns\":[{\"role\":\"user\",\"parts\":[{\"text\":\"") + t + "\"}]}],\"turnComplete\":true}}");
   askedAt = millis();
@@ -800,6 +817,7 @@ void handleCommand(String raw) {
 }
 
 void setup() {
+  Serial.setTxBufferSize(4096);                    // long answers: don't drop text on the USB port
   Serial.begin(115200);
   delay(1500);                                     // (time for the USB serial port to appear)
   Serial.printf("\nWS35_GeminiLive %s\n", GL_VERSION);
