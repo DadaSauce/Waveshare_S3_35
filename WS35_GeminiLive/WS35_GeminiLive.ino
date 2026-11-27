@@ -1,6 +1,6 @@
 /*
   =============================================================================
-   WS35_GeminiLive - experiment: push-to-talk voice chat with Gemini Live
+   WS35_GeminiLive - experiment: voice chat with Gemini Live ("Hi ESP" or push-to-talk)
    on the Waveshare ESP32-S3-Touch-LCD-3.5 (its own mic + speaker)
   =============================================================================
   A test bench for the Desk Assistant's Gemini code, on a board whose audio
@@ -10,14 +10,18 @@
   BOARD:  esp32 core 3.3.12 -> "ESP32S3 Dev Module", with
             USB CDC On Boot: Enabled      (Serial over the USB-C port, 115200)
             Flash Size: 16MB              PSRAM: OPI PSRAM
-            Partition Scheme: 16M Flash (3MB APP/9.9MB FATFS)
-          (not the "ClockNest SR" scheme - that one wants a voice model file.
-           Settings live in the same place in both, so ClockNest's settings
-           are still there when you flash ClockNest back.)
+            Partition Scheme: ESP SR 16M (3MB APP/6MB SPIFFS/3.9MB MODEL)
+          (the upload also writes the wake word model. Settings live in the
+           same place as ClockNest's, so they are still there when you flash
+           ClockNest back.)
 
-  TALK:   hold BOOT (or keep a finger anywhere on the screen) and talk; let go
-          and the answer comes out of the speaker. Pressing again while it
-          talks cuts it off and starts your next question.
+  TALK:   say "Hi ESP" (beep), then your question - it notices when you stop.
+          After the answer it listens 8 s more for a follow-up (no "Hi ESP"
+          needed); quiet for 8 s and it waits for "Hi ESP" again.
+          Or hold BOOT (or keep a finger anywhere on the screen) and talk; let
+          go for the answer. "Hi ESP" or a press while it talks cuts it off.
+          The mic never goes to Google until "Hi ESP" or a press; while the
+          answer plays it isn't listened to at all (no echo).
 
   Serial commands (secrets are stored on the board, never in the sketch or git):
     ssid <name> | pass <password> | pass (open network) | wifi
@@ -27,6 +31,8 @@
     lang <language>        (the language it answers in; default English)
     vol <0-100> | gain <0-10> (mic, 3 dB steps) | boost <0-7> (6 dB steps)
     mic (2 s level test) | tone (speaker test)
+    wake on|off            ("Hi ESP" listening; push-to-talk always works)
+    vad <level>            (speech detection level, default 500 - "mic" suggests one)
     ask <text>             (a typed question, answered out loud)
     nest                   (read the thermostat now - tests the Nest link without Gemini)
     raw                    (show every message from Gemini, audio shortened - for debugging)
@@ -35,11 +41,14 @@
   AUDIO PATH (same codec set-up as ClockNest):
     ES8311 codec on one I2S port at 48 kHz stereo (BCLK 13, LRCK 15, DOUT 16,
     DIN 14, MCLK 12), speaker amp on I/O-expander pin P7.
-    mic:  48 kHz -> 16 kHz (average of 3) -> base64 -> Gemini
+    mic:  48 kHz -> 16 kHz (average of 3) -> 4 s ring in PSRAM, read by the
+          wake word (ESP-SR WakeNet, on the board) and, after "Hi ESP" or a
+          press, sent to Gemini (base64), starting 0.5 s before speech began
     reply: Gemini's 24 kHz -> PSRAM ring -> doubled to 48 kHz -> speaker
 
   GEMINI: one secure WebSocket (WSS) to the Live API. Mic audio goes between
-  activityStart and activityEnd (no automatic voice detection), the 24 kHz
+  activityStart and activityEnd (the board decides when you stopped: 1 s
+  below the "vad" level; with the button, when you let go), the 24 kHz
   reply audio is played as it arrives, and both sides' words are printed.
   The session closes after 2 minutes unused; the next press opens a new one.
 
@@ -52,7 +61,7 @@
   Temperatures are in the thermostat's own unit (F or C).
   =============================================================================
 */
-#define GL_VERSION "0.2.3"
+#define GL_VERSION "0.3.0"
 
 #include <Wire.h>
 #include <WiFi.h>
@@ -66,6 +75,8 @@
 #include "esp_random.h"
 #include "mbedtls/platform.h"     // TLS memory in PSRAM
 #include "mbedtls/base64.h"
+#include "ESP_SR.h"             // (not used directly: makes the build write the voice model, srmodels.bin)
+#include "gl_sr.h"              // "Hi ESP" wake word (ESP-SR)
 #include "google_roots.h"         // Google Trust Services roots (public certificates)
 
 // ---- board ----
@@ -92,6 +103,8 @@ const uint32_t MAX_TALK_MS = 30000;             // one question: at most 30 s
 Preferences prefs;
 String wifiSsid, wifiPass, apiKey, modelName, language;
 int volPct = 85, micGain = 10, micBoost = 5;
+bool wakeOn = true;                             // "Hi ESP" listening
+int vadLevel = 500;                             // mic level (rms) that counts as speech
 
 // ---- audio ----
 I2SClass i2s;
@@ -116,6 +129,9 @@ String heardText, saidText;                     // transcriptions of the current
 bool rawLog = false;                            // "raw": print every message from Gemini (audio data shortened)
 bool saidOpen = false;                          // the "gemini:" line is being written as words arrive
 uint32_t askedAt = 0;                           // end of the question (to time the first answer audio)
+bool srRunning = false;                         // the wake word engine started
+volatile bool wakeHeard = false;                // set by the wake word task
+bool followUp = false;                          // after this answer, listen 8 s for a follow-up
 
 enum State { IDLE, TALKING, WAITING };
 // the thermostat as read from Google (types up here: the IDE puts function declarations above)
@@ -249,30 +265,52 @@ void audioTask(void*) {
 }
 
 // ============================================================ microphone
-// Reads n samples at 16 kHz into pcm (from 3n frames at 48 kHz, left slot - the
-// codec puts the mic on both); returns the peak.
+// One task reads the codec and keeps the last ~4 s at 16 kHz in a ring (PSRAM).
+// Everyone else - the wake word, push-to-talk, hands-free listening, the mic
+// test - reads that ring with a position of their own, so nobody steals audio.
+const uint32_t MIC_RING = 65536;                // samples (power of two: positions can wrap)
+int16_t* micRing = nullptr;
+volatile uint32_t micHead = 0;                  // samples written so far (counts up forever)
 int32_t dcAcc = 0;
-int readMic(int16_t* pcm, int n) {
-  static int16_t raw[1600 * 3 * 2];             // up to 100 ms of 48 kHz stereo
-  if (n > 1600) n = 1600;
-  int frames = i2s.readBytes((char*)raw, n * 3 * 4) / 4;
-  int got = frames / 3, peak = 0;
-  for (int i = 0; i < got; i++) {
-    int32_t s = ((int32_t)raw[6 * i] + raw[6 * i + 2] + raw[6 * i + 4]) / 3;   // average 3 = simple low-pass
-    dcAcc += s - (dcAcc >> 10);                 // slow DC filter
-    s -= dcAcc >> 10;
-    s = constrain(s, -32768, 32767);
-    pcm[i] = s;
-    if (abs(s) > peak) peak = abs(s);
+
+void micTask(void*) {
+  static int16_t raw[480 * 2];                  // 10 ms of 48 kHz stereo
+  for (;;) {
+    int frames = i2s.readBytes((char*)raw, sizeof(raw)) / 4;
+    uint32_t h = micHead;
+    for (int i = 0; i + 3 <= frames; i += 3) {
+      int32_t s = ((int32_t)raw[2 * i] + raw[2 * i + 2] + raw[2 * i + 4]) / 3;   // left slot, average 3
+      dcAcc += s - (dcAcc >> 10);               // slow DC filter
+      s -= dcAcc >> 10;
+      micRing[h++ & (MIC_RING - 1)] = (int16_t)constrain(s, -32768, 32767);
+    }
+    micHead = h;
   }
-  for (int i = got; i < n; i++) pcm[i] = 0;
-  return peak;
 }
 
-void micDropOld() {                             // throw away what the mic heard before now
-  static int16_t junk[480 * 2];
-  for (int i = 0; i < 10; i++) i2s.readBytes((char*)junk, sizeof(junk));
+// copies n samples from position 'pos' (waits until they exist) and moves pos on;
+// returns the rms, and the peak in *peak
+int readMicAt(uint32_t& pos, int16_t* out, int n, int* peak = nullptr) {
+  while ((int32_t)(micHead - pos) < n) vTaskDelay(1);
+  if (micHead - pos > MIC_RING - 1600) pos = micHead - n;   // fell too far behind: skip ahead
+  double sq = 0; int pk = 0;
+  for (int i = 0; i < n; i++) {
+    int16_t v = micRing[pos++ & (MIC_RING - 1)];
+    out[i] = v; sq += (double)v * v;
+    if (abs(v) > pk) pk = abs(v);
+  }
+  if (peak) *peak = pk;
+  return (int)sqrt(sq / n);
 }
+
+// the wake word engine's input (its own task): the same ring
+esp_err_t srFill(void*, void* out, size_t len, size_t* got, uint32_t) {
+  static uint32_t pos = micHead;
+  readMicAt(pos, (int16_t*)out, len / 2);
+  *got = len;
+  return ESP_OK;
+}
+void srWake(void*) { wakeHeard = true; }
 
 // ============================================================ WebSocket (RFC 6455, client side)
 bool readExact(uint8_t* b, size_t n, uint32_t toMs = 5000) {
@@ -708,28 +746,90 @@ void sendAudioChunk(const int16_t* pcm, int n) {
   wsSendText(js);
 }
 
-void talk() {                                      // BOOT / screen held: stream the mic until let go
+void startTurn() {                                 // a question begins
   ringFlush(); replyDone = true;                   // cut off the answer if one was playing
-  Serial.println("listening... (let go when you're done)");
-  if (!ensureSession()) { while (talkHeld()) delay(10); return; }
   wsSendText("{\"realtimeInput\":{\"activityStart\":{}}}");
   endSaid();
   heardText = ""; saidText = "";
   state = TALKING;
-  micDropOld();
-  static int16_t pcm[1600];                        // 100 ms at 16 kHz
-  uint32_t t0 = millis(); int peak = 0;
-  while (talkHeld() && wsOpen && millis() - t0 < MAX_TALK_MS) {
-    peak = max(peak, readMic(pcm, 1600));
-    sendAudioChunk(pcm, 1600);
-    wsPoll();
-  }
+}
+
+void endTurn(uint32_t t0, int peak) {              // the question is complete
   wsSendText("{\"realtimeInput\":{\"activityEnd\":{}}}");
   askedAt = millis();
   Serial.printf("thinking... (%.1f s of audio, peak %d)\n", (millis() - t0) / 1000.0, peak);
   if (peak < 300) Serial.println("  (very quiet - try \"gain\" / \"boost\", or the \"mic\" test)");
   state = WAITING; lastUse = millis();
+  followUp = true;                                 // listen for a follow-up after the answer
+  wakeHeard = false;                               // ("Hi ESP" said during the question: ignore)
+}
+
+void talk() {                                      // BOOT / screen held: stream the mic until let go
+  followUp = false;
+  ringFlush(); replyDone = true;
+  Serial.println("listening... (let go when you're done)");
+  uint32_t pos = micHead;                          // from the moment of the press
+  if (!ensureSession()) { while (talkHeld()) delay(10); return; }
+  startTurn();
+  static int16_t pcm[1600];                        // 100 ms at 16 kHz
+  uint32_t t0 = millis(); int peak = 0, pk;
+  while (talkHeld() && wsOpen && millis() - t0 < MAX_TALK_MS) {
+    readMicAt(pos, pcm, 1600, &pk); peak = max(peak, pk);
+    sendAudioChunk(pcm, 1600);
+    wsPoll();
+  }
+  endTurn(t0, peak);
   while (talkHeld()) delay(10);
+}
+
+// Hands-free: waits up to waitMs (of audio from 'pos') for speech, then sends it -
+// from 0.5 s before it began - until 1 s below the "vad" level. Returns true if a
+// question went out. A press or "Hi ESP" stops the waiting (they take over).
+bool listenTurn(uint32_t pos, uint32_t waitMs) {
+  static int16_t pcm[1600];                        // 100 ms
+  const uint32_t from = pos;
+  int loud = 0;
+  for (;;) {                                       // 1. wait for speech
+    if (talkHeld() || wakeHeard) return false;
+    int rms = readMicAt(pos, pcm, 1600);
+    wsPoll();
+    if (rms > vadLevel) { if (++loud >= 2) break; } else loud = 0;   // 0.2 s of speech
+    if ((pos - from) / 16 > waitMs) return false;
+  }
+  pos -= min<uint32_t>(pos - from, 8000);          // back up 0.5 s: the first syllable too
+  if (!ensureSession()) return false;
+  startTurn();
+  uint32_t t0 = millis(); int peak = 0, quiet = 0, pk;
+  while (wsOpen && millis() - t0 < MAX_TALK_MS) {  // 2. send it until 1 s of quiet
+    int rms = readMicAt(pos, pcm, 1600, &pk); peak = max(peak, pk);
+    sendAudioChunk(pcm, 1600);
+    wsPoll();
+    if (rms > vadLevel) quiet = 0; else if (++quiet >= 10) break;
+  }
+  endTurn(t0, peak);
+  return true;
+}
+
+void beep() {                                      // short "I'm listening" beep
+  for (int i = 0; i < SPK_RATE * 12 / 100; i++) {
+    float env = min(1.0f, min(i, SPK_RATE * 12 / 100 - i) / 120.0f);   // no clicks
+    int16_t s = (int16_t)(7000 * env * sinf(2 * PI * 1200 * i / SPK_RATE));
+    ringPush(&s, 1);
+  }
+  replyDone = true;
+}
+
+void onWake() {                                    // "Hi ESP" heard
+  wakeHeard = false;
+  if (state == TALKING) return;
+  followUp = false;
+  ringFlush();                                     // cut off the answer if one was playing
+  Serial.println("\"Hi ESP\" - listening...");
+  ampOn(true); lastSound = millis();
+  beep();
+  uint32_t pos = micHead + 16000 * 3 / 10;         // start listening after the beep
+  if (!ensureSession()) return;                    // (connects while you talk: the ring keeps it)
+  if (!listenTurn(pos, 6000)) Serial.println("  (no question heard)");
 }
 
 void ask(const String& text) {                     // a typed question
@@ -771,16 +871,19 @@ void tone440() {
 }
 
 void micTest() {
-  Serial.println("mic: 2 s - say something");
-  micDropOld();
+  Serial.println("mic: 2 s - stay quiet for a moment, then say something");
   static int16_t pcm[1600];
-  int peak = 0; double sum = 0; int n = 0;
+  uint32_t pos = micHead;
+  int peak = 0, lo = 99999, hi = 0, pk;
   for (int k = 0; k < 20; k++) {
-    peak = max(peak, readMic(pcm, 1600));
-    for (int i = 0; i < 1600; i++) { sum += (double)pcm[i] * pcm[i]; n++; }
+    int rms = readMicAt(pos, pcm, 1600, &pk);
+    peak = max(peak, pk); lo = min(lo, rms); hi = max(hi, rms);
   }
-  Serial.printf("mic: peak %d, rms %d (speech should peak around 3000-20000; gain %d, boost %d)\n",
-                peak, (int)sqrt(sum / n), micGain, micBoost);
+  Serial.printf("mic: peak %d; level (rms per 0.1 s) quietest %d, loudest %d   (gain %d, boost %d)\n",
+                peak, lo, hi, micGain, micBoost);
+  Serial.printf("     speech should peak around 3000-20000. Speech detection (vad) is %d:\n", vadLevel);
+  Serial.printf("     it should sit well above the quiet level and below your speech - about %d here\n",
+                max(lo * 3, (lo + hi) / 4));
 }
 
 void printStatus() {
@@ -792,17 +895,21 @@ void printStatus() {
                 modelName.c_str(), language.c_str(), wsOpen ? (setupDone ? "open" : "setting up") : "closed");
   Serial.printf("audio:  %s, vol %d, mic gain %d (%d dB), boost %d (%d dB)\n", audioOk ? "ok" : "NOT RUNNING",
                 volPct, micGain, micGain * 3, micBoost, micBoost * 6);
+  Serial.printf("wake:   %s\n", !srRunning ? "not running (Partition Scheme \"ESP SR 16M\"?)"
+                          : wakeOn ? "listening for \"Hi ESP\"" : "off (\"wake on\")");
+  Serial.printf("listen: speech detection level %d\n", vadLevel);
   Serial.printf("nest:   %s\n", nestReady() ? "signed in (ClockNest's sign-in)" : "not set up - sign in with ClockNest first");
   Serial.printf("memory: internal %u free, PSRAM %u free\n",
                 heap_caps_get_free_size(MALLOC_CAP_INTERNAL), heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }
 
 void printHelp() {
-  Serial.println("hold BOOT (or touch the screen) and talk; let go for the answer (again = cut it off)");
+  Serial.println("say \"Hi ESP\", or hold BOOT (or touch the screen) and talk; let go for the answer");
   Serial.println("wifi:   ssid <name> | pass <password> | pass (open network) | wifi");
   Serial.println("gemini: key <API key> | model <name> | lang <language> | ask <text> | bye");
   Serial.println("nest:   nest (read it now; ask Gemini to read or change it)");
   Serial.println("audio:  vol <0-100> | gain <0-10> | boost <0-7> | mic | tone");
+  Serial.println("listen: wake on|off | vad <level>");
   Serial.println("other:  status | raw (show Gemini's messages) | help");
 }
 
@@ -844,6 +951,12 @@ void handleCommand(String raw) {
     micBoost = constrain(raw.substring(6).toInt(), 0, 7); prefs.putInt("boost", micBoost);
     setMicGain();
     Serial.printf("audio: mic boost %d (%d dB)\n", micBoost, micBoost * 6);
+  } else if (in == "wake on" || in == "wake off") {
+    wakeOn = in == "wake on"; prefs.putBool("wake", wakeOn);
+    Serial.printf("wake: \"Hi ESP\" %s\n", wakeOn ? (srRunning ? "on" : "on (but the wake word isn't running - see status)") : "off");
+  } else if (in.startsWith("vad ")) {
+    vadLevel = constrain(raw.substring(4).toInt(), 50, 20000); prefs.putInt("vad", vadLevel);
+    Serial.printf("listen: speech detection level %d\n", vadLevel);
   } else if (in == "mic") micTest();
   else if (in == "tone") { tone440(); Serial.println("audio: 1 s of 440 Hz"); }
   else if (in.startsWith("ask ")) ask(raw.substring(4));
@@ -880,9 +993,12 @@ void setup() {
   volPct    = prefs.getInt("vol", 85);
   micGain   = prefs.getInt("gain", 10);
   micBoost  = prefs.getInt("boost", 5);
+  wakeOn    = prefs.getBool("wake", true);
+  vadLevel  = prefs.getInt("vad", 500);
 
   ring = (int16_t*)heap_caps_malloc(RING_SAMPLES * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (!ring) { Serial.println("!! no memory for the audio buffer"); for (;;) delay(1000); }
+  micRing = (int16_t*)heap_caps_calloc(MIC_RING, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!ring || !micRing) { Serial.println("!! no memory for the audio buffer"); for (;;) delay(1000); }
 
   Wire.begin(PIN_SDA, PIN_SCL, 400000);
   expanderInit();
@@ -896,6 +1012,7 @@ void setup() {
       setVolume(volPct);
       setMicGain();
       xTaskCreatePinnedToCore(audioTask, "audio", 4096, nullptr, 5, nullptr, 0);
+      xTaskCreatePinnedToCore(micTask, "mic", 4096, nullptr, 6, nullptr, 1);
     }
   }
 
@@ -903,6 +1020,13 @@ void setup() {
   Serial.println(nestReady() ? "nest: using ClockNest's sign-in" : "nest: no sign-in on this board (ClockNest's nest_auth.py) - Nest functions off");
   wifiStart();
   if (apiKey.isEmpty()) Serial.println("gemini: no API key yet - \"key <your key>\" (Google AI Studio)");
+  if (audioOk) {
+    esp_err_t e = gl_sr_start(srFill, nullptr, srWake, nullptr);
+    srRunning = e == ESP_OK;
+    if (srRunning) Serial.printf("wake: listening for \"Hi ESP\" (%s)%s\n", gl_sr_wake_word(), wakeOn ? "" : " - off for now (\"wake on\")");
+    else Serial.printf("wake: no wake word (%s) - is the Partition Scheme \"ESP SR 16M\"? Push-to-talk still works\n",
+                       e == ESP_ERR_NOT_FOUND ? "no voice model in flash" : esp_err_to_name(e));
+  }
   printHelp();
 }
 
@@ -917,7 +1041,14 @@ void loop() {
     delay(20);
     if (talkHeld()) talk();
   }
+  if (wakeHeard) { if (wakeOn) onWake(); else wakeHeard = false; }
   wsPoll();
+  // follow-up: once the answer has finished playing, listen 8 s for another question
+  if (followUp && state == IDLE && !playing && ringCount() == 0 && millis() - lastSound > 400) {
+    followUp = false;
+    Serial.println("(listening for a follow-up...)");
+    if (!listenTurn(micHead, 8000)) Serial.println(wakeOn && srRunning ? "(waiting for \"Hi ESP\")" : "(done)");
+  }
   // speaker amp: on while there is something to play, off 1.5 s after it ends
   bool sound = playing || ringCount() > 0;
   if (sound) { lastSound = millis(); ampOn(true); }
