@@ -28,6 +28,7 @@
     mic (2 s level test) | tone (speaker test)
     ask <text>             (a typed question, answered out loud)
     nest                   (read the thermostat now - tests the Nest link without Gemini)
+    raw                    (show every message from Gemini, audio shortened - for debugging)
     status | bye (close the Gemini session) | help
 
   AUDIO PATH (same codec set-up as ClockNest):
@@ -50,7 +51,7 @@
   Temperatures are in the thermostat's own unit (F or C).
   =============================================================================
 */
-#define GL_VERSION "0.2.1"
+#define GL_VERSION "0.2.2"
 
 #include <Wire.h>
 #include <WiFi.h>
@@ -111,6 +112,7 @@ uint8_t* txBuf = nullptr;  size_t txCap = 0;    // outgoing frame (PSRAM)
 char* msgBuf = nullptr;    size_t msgCap = 0, msgLen = 0;   // incoming message (PSRAM)
 uint8_t* pcmTmp = nullptr; size_t pcmCap = 0;   // decoded reply audio (PSRAM)
 String heardText, saidText;                     // transcriptions of the current turn
+bool rawLog = false;                            // "raw": print every message from Gemini (audio data shortened)
 bool saidOpen = false;                          // the "gemini:" line is being written as words arrive
 uint32_t askedAt = 0;                           // end of the question (to time the first answer audio)
 
@@ -563,7 +565,24 @@ void collectText(const char* m, const char* field, String& into) {
   }
 }
 
+// prints a message from Gemini with each "data":"<base64>" shortened to its length
+void printRaw(const char* m) {
+  Serial.print("raw: ");
+  const char* p = m;
+  for (;;) {
+    const char* d = strstr(p, "\"data\":\"");
+    if (!d) { Serial.println(p); return; }
+    d += 8;
+    Serial.write((const uint8_t*)p, d - p);
+    const char* e = strchr(d, '"');
+    if (!e) { Serial.println("..."); return; }
+    Serial.printf("<%u chars>", (unsigned)(e - d));
+    p = e;
+  }
+}
+
 void handleMessage(char* m) {
+  if (rawLog) { endSaid(); printRaw(m); }
   if (strstr(m, "\"setupComplete\"")) { setupDone = true; Serial.println("gemini: ready"); }
   if (strstr(m, "\"toolCall\"")) { endSaid(); handleToolCall(m); return; }
   char* p = m;
@@ -766,7 +785,7 @@ void printHelp() {
   Serial.println("gemini: key <API key> | model <name> | ask <text> | bye");
   Serial.println("nest:   nest (read it now; ask Gemini to read or change it)");
   Serial.println("audio:  vol <0-100> | gain <0-10> | boost <0-7> | mic | tone");
-  Serial.println("other:  status | help");
+  Serial.println("other:  status | raw (show Gemini's messages) | help");
 }
 
 void handleCommand(String raw) {
@@ -812,6 +831,10 @@ void handleCommand(String raw) {
     else { JsonDocument d; nestToJson(n, d.to<JsonObject>()); String o; serializeJson(d, o); Serial.println("nest: " + o); }
   }
   else if (in == "bye") wsClose("bye");
+  else if (in == "raw" || in == "raw on" || in == "raw off") {
+    rawLog = in == "raw" ? !rawLog : in == "raw on";
+    Serial.printf("raw: Gemini's messages %s\n", rawLog ? "shown (audio data shortened) - \"raw\" again to stop" : "hidden");
+  }
   else if (in == "status") printStatus();
   else printHelp();
 }
