@@ -16,8 +16,9 @@
            ClockNest back.)
 
   TALK:   say "Hi ESP" (beep), then your question - it notices when you stop.
-          After the answer it listens 8 s more for a follow-up (no "Hi ESP"
-          needed); quiet for 8 s and it waits for "Hi ESP" again.
+          After the answer it listens a few seconds more for a follow-up (no
+          "Hi ESP" needed; "follow" sets how long, 0 = off). A follow-up has to
+          be clearly spoken to it: 1.5 x the "vad" level, for at least 0.4 s.
           Or hold BOOT (or keep a finger anywhere on the screen) and talk; let
           go for the answer (a tap under 0.3 s is ignored). A press while it
           talks cuts it off ("Hi ESP" is ignored then - its own voice could
@@ -35,6 +36,8 @@
     mic (2 s level test) | tone (speaker test)
     wake on|off            ("Hi ESP" listening; push-to-talk always works)
     vad <level>            (speech detection level, default 500 - "mic" suggests one)
+    follow <seconds>       (follow-up window after an answer, 0-10, default 5; 0 = off)
+    tz <POSIX time zone>   (default PST8PDT,M3.2.0,M11.1.0 = US Pacific)
     ask <text>             (a typed question, answered out loud)
     nest                   (read the thermostat now - tests the Nest link without Gemini)
     raw                    (show every message from Gemini, audio shortened - for debugging)
@@ -61,9 +64,12 @@
   and sends the result back, and Gemini says the answer. The Nest sign-in is
   the one ClockNest saved on the board (nest_auth.py) - nothing to set up here.
   Temperatures are in the thermostat's own unit (F or C).
+  TIME: a fourth function, get_local_time, gives the local date and time (time
+  zone "tz", clock from the internet), so "what time is it?" isn't answered in
+  UTC. ClockNest's weather place, if set, tells Gemini where you are.
   =============================================================================
 */
-#define GL_VERSION "0.3.2"
+#define GL_VERSION "0.3.3"
 
 #include <Wire.h>
 #include <WiFi.h>
@@ -97,7 +103,9 @@ const char* SYSTEM_PROMPT =
   "You speak through a small speaker, so keep answers short and conversational: one to three "
   "sentences unless the user asks for more. Do not use lists or markdown. "
   "You can read and control the home's Nest thermostat with your functions; say temperatures "
-  "as whole numbers in the thermostat's unit. When asked to change it, do it, then confirm briefly.";
+  "as whole numbers in the thermostat's unit. When asked to change it, do it, then confirm briefly. "
+  "For the current time or date, always call get_local_time and give the user's local time; "
+  "do not mention the time zone unless asked.";
 const uint32_t SESSION_IDLE_MS = 120000;        // close the session after 2 min unused
 const uint32_t MAX_TALK_MS = 30000;             // one question: at most 30 s
 
@@ -106,6 +114,8 @@ Preferences prefs;
 String wifiSsid, wifiPass, apiKey, modelName, language;
 int volPct = 85, micGain = 10, micBoost = 5;
 bool wakeOn = true;                             // "Hi ESP" listening
+int followS = 5;                                // follow-up window after an answer, s (0 = off)
+String tzInfo, place;                           // POSIX time zone; where the user is (ClockNest's weather place)
 int vadLevel = 500;                             // mic level (rms) that counts as speech
 
 // ---- audio ----
@@ -377,8 +387,7 @@ void nestLoadCreds() {
   cn.end();
 }
 
-const char* TOOLS_JSON =
-  "\"tools\":[{\"functionDeclarations\":["
+const char* NEST_TOOLS =
   "{\"name\":\"get_thermostat\",\"description\":\"Reads the home's Nest thermostat: room temperature, "
     "humidity, mode, eco, whether it is heating or cooling right now, and the target temperature(s). "
     "Temperatures are in the thermostat's unit (given as 'unit').\"},"
@@ -389,8 +398,17 @@ const char* TOOLS_JSON =
   "{\"name\":\"set_temperature\",\"description\":\"Sets the target temperature in the thermostat's unit. "
     "In HEAT mode give heat, in COOL mode give cool, in HEATCOOL give both. Turns eco off if it was on.\","
     "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"heat\":{\"type\":\"NUMBER\"},"
-    "\"cool\":{\"type\":\"NUMBER\"}}}}"
-  "]}]";
+    "\"cool\":{\"type\":\"NUMBER\"}}}}";
+const char* TIME_TOOL =
+  "{\"name\":\"get_local_time\",\"description\":\"The current local date, time and time zone where "
+    "the user is.\"}";
+
+// the functions Gemini may call: the time always, the Nest when it is signed in
+String toolsJson() {
+  return String("\"tools\":[{\"functionDeclarations\":[") + TIME_TOOL +
+         (nestReady() ? String(",") + NEST_TOOLS : String("")) + "]}]";
+}
+
 
 int httpsRequest(const String& url, const char* method, const String& body, const char* type, bool auth, String& reply) {
   WiFiClientSecure client;
@@ -481,7 +499,26 @@ void nestToJson(const NestNow& n, JsonObject o) {
 }
 
 // runs one function Gemini asked for; fills 'out' with the result (or "error")
+// where the user is, for the instructions ("" if ClockNest has no weather place)
+String placeNote() {
+  if (place.isEmpty()) return "";
+  String p = place; p.replace("\\", " "); p.replace("\"", "'");
+  return " The user is in " + p + ".";
+}
+
+void localTime(JsonObject out) {
+  struct tm t;
+  time_t now = time(nullptr);
+  if (now < 1700000000) { out["error"] = "the clock isn't set yet (no internet time)"; return; }
+  localtime_r(&now, &t);
+  char b[48];
+  strftime(b, sizeof(b), "%I:%M %p", &t); out["time"] = String(b[0] == '0' ? b + 1 : b);
+  strftime(b, sizeof(b), "%A, %B %d, %Y", &t); out["date"] = String(b);
+  strftime(b, sizeof(b), "%Z", &t); out["time_zone"] = String(b);
+}
+
 void runTool(const String& name, JsonObject args, JsonObject out) {
+  if (name == "get_local_time") { localTime(out); return; }
   NestNow n;
   String e = nestRead(n);
   if (e.length()) { out["error"] = e; return; }
@@ -573,9 +610,9 @@ bool wsConnect() {
     "\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]},"
     "\"systemInstruction\":{\"parts\":[{\"text\":\"" + SYSTEM_PROMPT +
       " RESPOND IN " + language + ". YOU MUST RESPOND UNMISTAKABLY IN " + language +
-      ", from the very first word, whatever language the audio seems to be in.\"}]},"
+      ", from the very first word, whatever language the audio seems to be in." + placeNote() + "\"}]},"
     "\"realtimeInputConfig\":{\"automaticActivityDetection\":{\"disabled\":true}},"
-    "\"inputAudioTranscription\":{},\"outputAudioTranscription\":{}" + String(nestReady() ? String(",") + TOOLS_JSON : String("")) + "}}";
+    "\"inputAudioTranscription\":{},\"outputAudioTranscription\":{}" + "," + toolsJson() + "}}";
   if (!wsSendText(setup)) return false;
   Serial.printf("gemini: connected in %lu ms, setting up %s\n", millis() - t0, modelName.c_str());
   lastUse = millis();
@@ -830,7 +867,10 @@ bool listenTurn(uint32_t pos, uint32_t waitMs, bool followUpWait = false) {
     // a follow-up wait gives way as soon as Gemini (still) has something to say:
     // listening resumes after that has played
     if (followUpWait && speakerBusy()) { followUp = true; return false; }
-    if (rms > vadLevel) { if (++loud >= 2) break; } else loud = 0;   // 0.2 s of speech
+    // speech: over the vad level for 0.2 s - for a follow-up, 1.5 x louder for 0.4 s
+    // (said to it, not background talk or a TV)
+    int level = followUpWait ? vadLevel * 3 / 2 : vadLevel;
+    if (rms > level) { if (++loud >= (followUpWait ? 4 : 2)) break; } else loud = 0;
     if ((pos - from) / 16 > waitMs) return false;
   }
   pos -= min<uint32_t>(pos - from, 8000);          // back up 0.5 s: the first syllable too
@@ -898,7 +938,7 @@ void wifiStart() {
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) { delay(250); Serial.print('.'); }
   if (WiFi.status() == WL_CONNECTED) {
     Serial.printf(" ok, %s (%d dBm)\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
-    configTime(0, 0, "pool.ntp.org", "time.google.com");
+    configTzTime(tzInfo.c_str(), "pool.ntp.org", "time.google.com");
   } else Serial.println(" failed (\"wifi\" retries)");
 }
 
@@ -935,7 +975,11 @@ void printStatus() {
                 volPct, micGain, micGain * 3, micBoost, micBoost * 6);
   Serial.printf("wake:   %s\n", !srRunning ? "not running (Partition Scheme \"ESP SR 16M\"?)"
                           : wakeOn ? "listening for \"Hi ESP\"" : "off (\"wake on\")");
-  Serial.printf("listen: speech detection level %d\n", vadLevel);
+  Serial.printf("listen: speech detection level %d, follow-up window %d s\n", vadLevel, followS);
+  { time_t n = time(nullptr); struct tm t; localtime_r(&n, &t); char b[40];
+    strftime(b, sizeof(b), "%a %b %d %H:%M %Z", &t);
+    Serial.printf("time:   %s (%s)%s\n", n > 1700000000 ? b : "not set yet", tzInfo.c_str(),
+                  place.length() ? (", place: " + place).c_str() : ""); }
   Serial.printf("nest:   %s\n", nestReady() ? "signed in (ClockNest's sign-in)" : "not set up - sign in with ClockNest first");
   Serial.printf("memory: internal %u free, PSRAM %u free\n",
                 heap_caps_get_free_size(MALLOC_CAP_INTERNAL), heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
@@ -947,7 +991,8 @@ void printHelp() {
   Serial.println("gemini: key <API key> | model <name> | lang <language> | ask <text> | bye");
   Serial.println("nest:   nest (read it now; ask Gemini to read or change it)");
   Serial.println("audio:  vol <0-100> | gain <0-10> | boost <0-7> | mic | tone");
-  Serial.println("listen: wake on|off | vad <level>");
+  Serial.println("listen: wake on|off | vad <level> | follow <seconds>");
+  Serial.println("time:   tz <POSIX time zone>");
   Serial.println("other:  status | raw (show Gemini's messages) | help");
 }
 
@@ -992,6 +1037,13 @@ void handleCommand(String raw) {
   } else if (in == "wake on" || in == "wake off") {
     wakeOn = in == "wake on"; prefs.putBool("wake", wakeOn);
     Serial.printf("wake: \"Hi ESP\" %s\n", wakeOn ? (srRunning ? "on" : "on (but the wake word isn't running - see status)") : "off");
+  } else if (in.startsWith("follow ")) {
+    followS = constrain(raw.substring(7).toInt(), 0, 10); prefs.putInt("follow", followS);
+    Serial.printf("listen: follow-up window %d s%s\n", followS, followS ? "" : " (off)");
+  } else if (in.startsWith("tz ")) {
+    tzInfo = raw.substring(3); tzInfo.trim(); prefs.putString("tz", tzInfo);
+    setenv("TZ", tzInfo.c_str(), 1); tzset();
+    Serial.printf("time: zone %s\n", tzInfo.c_str());
   } else if (in.startsWith("vad ")) {
     vadLevel = constrain(raw.substring(4).toInt(), 50, 20000); prefs.putInt("vad", vadLevel);
     Serial.printf("listen: speech detection level %d\n", vadLevel);
@@ -1032,6 +1084,10 @@ void setup() {
   micGain   = prefs.getInt("gain", 10);
   micBoost  = prefs.getInt("boost", 5);
   wakeOn    = prefs.getBool("wake", true);
+  followS   = constrain(prefs.getInt("follow", 5), 0, 10);
+  tzInfo    = prefs.getString("tz", "PST8PDT,M3.2.0,M11.1.0");
+  setenv("TZ", tzInfo.c_str(), 1); tzset();
+  { Preferences cn; if (cn.begin("clocknest", true)) { place = cn.getString("wxPlace", ""); cn.end(); } }
   vadLevel  = prefs.getInt("vad", 500);
 
   ring = (int16_t*)heap_caps_malloc(RING_SAMPLES * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -1081,11 +1137,12 @@ void loop() {
   }
   if (wakeHeard) { if (wakeOn) onWake(); else wakeHeard = false; }
   wsPoll();
-  // follow-up: once the answer has finished playing, listen 8 s for another question
+  // follow-up: once the answer has finished playing, listen a few seconds for another question
+  if (followUp && !followS) followUp = false;
   if (followUp && state == IDLE && !speakerBusy() && millis() - lastSound > 600) {
     followUp = false;
     Serial.println("(listening for a follow-up...)");
-    if (!listenTurn(micHead, 8000, true) && !followUp)
+    if (!listenTurn(micHead, followS * 1000, true) && !followUp)
       Serial.println(wakeOn && srRunning ? "(waiting for \"Hi ESP\")" : "(done)");
   }
   ampService();
