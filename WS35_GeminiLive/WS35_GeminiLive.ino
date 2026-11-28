@@ -61,7 +61,7 @@
   Temperatures are in the thermostat's own unit (F or C).
   =============================================================================
 */
-#define GL_VERSION "0.3.0"
+#define GL_VERSION "0.3.1"
 
 #include <Wire.h>
 #include <WiFi.h>
@@ -746,6 +746,14 @@ void sendAudioChunk(const int16_t* pcm, int n) {
   wsSendText(js);
 }
 
+// speaker amp: on while there is something to play, off 1.5 s after it ends.
+// Called from loop() and from every loop that waits (so the answer is never muted).
+bool speakerBusy() { return playing || ringCount() > 0; }
+void ampService() {
+  if (speakerBusy()) { lastSound = millis(); ampOn(true); }
+  else if (ampIsOn && millis() - lastSound > 1500) ampOn(false);
+}
+
 void startTurn() {                                 // a question begins
   ringFlush(); replyDone = true;                   // cut off the answer if one was playing
   wsSendText("{\"realtimeInput\":{\"activityStart\":{}}}");
@@ -784,8 +792,9 @@ void talk() {                                      // BOOT / screen held: stream
 
 // Hands-free: waits up to waitMs (of audio from 'pos') for speech, then sends it -
 // from 0.5 s before it began - until 1 s below the "vad" level. Returns true if a
-// question went out. A press or "Hi ESP" stops the waiting (they take over).
-bool listenTurn(uint32_t pos, uint32_t waitMs) {
+// question went out. A press or "Hi ESP" stops the waiting (they take over); so does
+// answer audio arriving during a follow-up wait.
+bool listenTurn(uint32_t pos, uint32_t waitMs, bool followUpWait = false) {
   static int16_t pcm[1600];                        // 100 ms
   const uint32_t from = pos;
   int loud = 0;
@@ -793,6 +802,10 @@ bool listenTurn(uint32_t pos, uint32_t waitMs) {
     if (talkHeld() || wakeHeard) return false;
     int rms = readMicAt(pos, pcm, 1600);
     wsPoll();
+    ampService();
+    // a follow-up wait gives way as soon as Gemini (still) has something to say:
+    // listening resumes after that has played
+    if (followUpWait && speakerBusy()) { followUp = true; return false; }
     if (rms > vadLevel) { if (++loud >= 2) break; } else loud = 0;   // 0.2 s of speech
     if ((pos - from) / 16 > waitMs) return false;
   }
@@ -1047,13 +1060,11 @@ void loop() {
   if (followUp && state == IDLE && !playing && ringCount() == 0 && millis() - lastSound > 400) {
     followUp = false;
     Serial.println("(listening for a follow-up...)");
-    if (!listenTurn(micHead, 8000)) Serial.println(wakeOn && srRunning ? "(waiting for \"Hi ESP\")" : "(done)");
+    if (!listenTurn(micHead, 8000, true) && !followUp)
+      Serial.println(wakeOn && srRunning ? "(waiting for \"Hi ESP\")" : "(done)");
   }
-  // speaker amp: on while there is something to play, off 1.5 s after it ends
-  bool sound = playing || ringCount() > 0;
-  if (sound) { lastSound = millis(); ampOn(true); }
-  else if (ampIsOn && millis() - lastSound > 1500) ampOn(false);
-  if (wsOpen && sound) lastUse = millis();
+  ampService();
+  if (wsOpen && speakerBusy()) lastUse = millis();
   if (wsOpen && state == IDLE && millis() - lastUse > SESSION_IDLE_MS) wsClose("idle");
   delay(2);
 }
