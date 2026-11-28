@@ -19,7 +19,9 @@
           After the answer it listens 8 s more for a follow-up (no "Hi ESP"
           needed); quiet for 8 s and it waits for "Hi ESP" again.
           Or hold BOOT (or keep a finger anywhere on the screen) and talk; let
-          go for the answer. "Hi ESP" or a press while it talks cuts it off.
+          go for the answer (a tap under 0.3 s is ignored). A press while it
+          talks cuts it off ("Hi ESP" is ignored then - its own voice could
+          trigger it).
           The mic never goes to Google until "Hi ESP" or a press; while the
           answer plays it isn't listened to at all (no echo).
 
@@ -61,7 +63,7 @@
   Temperatures are in the thermostat's own unit (F or C).
   =============================================================================
 */
-#define GL_VERSION "0.3.1"
+#define GL_VERSION "0.3.2"
 
 #include <Wire.h>
 #include <WiFi.h>
@@ -116,7 +118,9 @@ volatile uint32_t ringHead = 0, ringTail = 0;   // head: written by loop, tail: 
 volatile bool replyDone = true;                 // the model finished its turn (play what's left)
 volatile bool playing = false;
 bool audioOk = false, ampIsOn = false;
-uint32_t lastSound = 0;                         // last time anything was playing (amp off 1.5 s later)
+uint32_t lastSound = 0;                         // last time anything was playing (amp off 10 s later)
+volatile bool flushReq = false;                 // ringFlush() asked: the audio task drops the ring up to flushTo
+volatile uint32_t flushTo = 0;
 
 // ---- WebSocket ----
 WiFiClientSecure tls;
@@ -132,6 +136,8 @@ uint32_t askedAt = 0;                           // end of the question (to time 
 bool srRunning = false;                         // the wake word engine started
 volatile bool wakeHeard = false;                // set by the wake word task
 bool followUp = false;                          // after this answer, listen 8 s for a follow-up
+bool micOpen = false;                           // listening to the user: answer audio arriving now is
+                                                //   the tail of an old answer - not played
 
 enum State { IDLE, TALKING, WAITING };
 // the thermostat as read from Google (types up here: the IDE puts function declarations above)
@@ -228,7 +234,7 @@ bool ensureBuf(void** buf, size_t* cap, size_t need) {   // grow a PSRAM buffer
   *buf = p; *cap = n; return true;
 }
 
-uint32_t ringCount() { return (ringHead + RING_SAMPLES - ringTail) % RING_SAMPLES; }
+uint32_t ringCount() { return flushReq ? (ringHead + RING_SAMPLES - flushTo) % RING_SAMPLES : (ringHead + RING_SAMPLES - ringTail) % RING_SAMPLES; }
 
 void ringPush(const int16_t* s, size_t n) {
   for (size_t i = 0; i < n; i++) {
@@ -239,7 +245,9 @@ void ringPush(const int16_t* s, size_t n) {
   }
 }
 
-void ringFlush() { ringTail = ringHead; playing = false; }
+// Flushing is done by the audio task itself (it owns ringTail): asking from here and
+// writing ringTail directly raced with it, and could replay old audio.
+void ringFlush() { flushTo = ringHead; flushReq = true; playing = false; }
 
 // Writes 10 ms blocks to the codec all the time (silence when there is nothing to
 // say), so it always waits on the I2S DMA and never spins. 24 kHz mono in, 48 kHz
@@ -249,6 +257,7 @@ void audioTask(void*) {
   static int16_t out[N * 2];
   int16_t prev = 0;
   for (;;) {
+    if (flushReq) { ringTail = flushTo; flushReq = false; playing = false; }
     uint32_t have = ringCount();
     if (!playing && have > 0 && (have >= SPK_RATE / 4 || replyDone)) playing = true;   // 250 ms buffered
     if (playing && have == 0) playing = false;
@@ -622,19 +631,23 @@ void collectText(const char* m, const char* field, String& into) {
 }
 
 // prints a message from Gemini with each "data":"<base64>" shortened to its length
+// prints a message from Gemini, with a time stamp and each "data": "<base64>"
+// shortened to its length (the server's JSON comes with spaces and new lines)
 void printRaw(const char* m) {
-  Serial.print("raw: ");
+  Serial.printf("raw %lu: ", millis());
   const char* p = m;
   for (;;) {
-    const char* d = strstr(p, "\"data\":\"");
-    if (!d) { Serial.println(p); return; }
-    d += 8;
-    Serial.write((const uint8_t*)p, d - p);
-    const char* e = strchr(d, '"');
-    if (!e) { Serial.println("..."); return; }
-    Serial.printf("<%u chars>", (unsigned)(e - d));
+    const char* d = strstr(p, "\"data\"");
+    if (!d) break;
+    const char* q = strchr(d + 6, '"');            // opening quote of the value
+    if (!q) break;
+    const char* e = strchr(q + 1, '"');
+    if (!e) break;
+    Serial.write((const uint8_t*)p, q + 1 - p);
+    Serial.printf("<%u chars>", (unsigned)(e - q - 1));
     p = e;
   }
+  Serial.println(p);
 }
 
 void handleMessage(char* m) {
@@ -655,9 +668,11 @@ void handleMessage(char* m) {
     if (ensureBuf((void**)&pcmTmp, &pcmCap, L * 3 / 4 + 4)) {
       size_t olen = 0;
       if (mbedtls_base64_decode(pcmTmp, pcmCap, &olen, (const unsigned char*)q, L) == 0) {
-        if (askedAt) { endSaid(); Serial.printf("  (first answer audio after %lu ms)\n", millis() - askedAt); askedAt = 0; }
-        ringPush((const int16_t*)pcmTmp, olen / 2);
-        replyDone = false;
+        if (!micOpen) {
+          if (askedAt) { endSaid(); Serial.printf("  (first answer audio after %lu ms)\n", millis() - askedAt); askedAt = 0; }
+          ringPush((const int16_t*)pcmTmp, olen / 2);
+          replyDone = false;
+        }
       }
     }
     p = e + 1;
@@ -746,16 +761,20 @@ void sendAudioChunk(const int16_t* pcm, int n) {
   wsSendText(js);
 }
 
-// speaker amp: on while there is something to play, off 1.5 s after it ends.
+// speaker amp: on while there is something to play.
 // Called from loop() and from every loop that waits (so the answer is never muted).
+// The amp stays on 10 s after the last sound: switching it off pops, loud enough for the
+// mic to take as speech during the follow-up window.
+const uint32_t AMP_HOLD_MS = 10000;
 bool speakerBusy() { return playing || ringCount() > 0; }
 void ampService() {
   if (speakerBusy()) { lastSound = millis(); ampOn(true); }
-  else if (ampIsOn && millis() - lastSound > 1500) ampOn(false);
+  else if (ampIsOn && millis() - lastSound > AMP_HOLD_MS) ampOn(false);
 }
 
 void startTurn() {                                 // a question begins
   ringFlush(); replyDone = true;                   // cut off the answer if one was playing
+  micOpen = true;
   wsSendText("{\"realtimeInput\":{\"activityStart\":{}}}");
   endSaid();
   heardText = ""; saidText = "";
@@ -764,6 +783,8 @@ void startTurn() {                                 // a question begins
 
 void endTurn(uint32_t t0, int peak) {              // the question is complete
   wsSendText("{\"realtimeInput\":{\"activityEnd\":{}}}");
+  micOpen = false;
+  ampOn(true); lastSound = millis();               // amp awake before the answer: no clipped start
   askedAt = millis();
   Serial.printf("thinking... (%.1f s of audio, peak %d)\n", (millis() - t0) / 1000.0, peak);
   if (peak < 300) Serial.println("  (very quiet - try \"gain\" / \"boost\", or the \"mic\" test)");
@@ -775,8 +796,11 @@ void endTurn(uint32_t t0, int peak) {              // the question is complete
 void talk() {                                      // BOOT / screen held: stream the mic until let go
   followUp = false;
   ringFlush(); replyDone = true;
-  Serial.println("listening... (let go when you're done)");
   uint32_t pos = micHead;                          // from the moment of the press
+  uint32_t pressed = millis();
+  while (talkHeld() && millis() - pressed < 300) delay(10);
+  if (millis() - pressed < 300) return;            // a tap or a touch glitch: not a question
+  Serial.println("listening... (let go when you're done)");
   if (!ensureSession()) { while (talkHeld()) delay(10); return; }
   startTurn();
   static int16_t pcm[1600];                        // 100 ms at 16 kHz
@@ -835,6 +859,7 @@ void beep() {                                      // short "I'm listening" beep
 void onWake() {                                    // "Hi ESP" heard
   wakeHeard = false;
   if (state == TALKING) return;
+  if (speakerBusy()) { Serial.println("(\"Hi ESP\" ignored while it talks - press to cut it off)"); return; }
   followUp = false;
   ringFlush();                                     // cut off the answer if one was playing
   Serial.println("\"Hi ESP\" - listening...");
@@ -1057,7 +1082,7 @@ void loop() {
   if (wakeHeard) { if (wakeOn) onWake(); else wakeHeard = false; }
   wsPoll();
   // follow-up: once the answer has finished playing, listen 8 s for another question
-  if (followUp && state == IDLE && !playing && ringCount() == 0 && millis() - lastSound > 400) {
+  if (followUp && state == IDLE && !speakerBusy() && millis() - lastSound > 600) {
     followUp = false;
     Serial.println("(listening for a follow-up...)");
     if (!listenTurn(micHead, 8000, true) && !followUp)
