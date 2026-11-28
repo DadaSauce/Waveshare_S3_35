@@ -11,7 +11,9 @@
     top row    Wi-Fi and Bluetooth status icons (grey = off, lit = on and
                  connected, red cross = on but not connected / no paired
                  phone), Nest (flame = heating, snowflake = cooling, grey =
-                 idle / off), alarm bell (amber = on, flashing = ringing,
+                 idle / off), microphone (blue = listening for "Hi ESP",
+                 grey = listening off, red cross = no Gemini: no key or no
+                 Wi-Fi - push-to-talk needs Gemini), alarm bell (amber = on, flashing = ringing,
                  none = off), chime note (amber = hourly chime on, hollow
                  grey = quiet hours now, none = chime off)
                top right: battery - fill shows the charge (red < 10%,
@@ -24,8 +26,19 @@
                target with up / down (sent 1.5 s after the last tap), modes
                HEAT, COOL, AUTO, OFF, ECO, in the thermostat's own unit.
 
-  VOICE: say "Hi ESP" (beep) - a blue LISTENING card shows for up to 6 s -
-  then say one of:
+  GEMINI (1.8.0): with a Gemini API key ('gemini key <key>', from Google AI
+  Studio; stored on the board) "Hi ESP" goes to Google's Gemini Live: ask
+  anything; the answer is spoken ('voice vol') and written on the card as it
+  is said. It can read the time, the weather, the Nest (and change its mode /
+  temperature), the alarm and the chime. After an answer it listens 5 s more
+  for a follow-up (Settings > Voice). PUSH-TO-TALK: hold the clock (or BOOT)
+  0.5 s, talk, let go - works even with "Hi ESP" listening off. A tap on the
+  card closes it and stops the answer. Settings > Voice: listening on/off,
+  follow-up seconds, Gemini's status.
+  Without a key or Wi-Fi, "Hi ESP" uses the built-in commands below.
+
+  VOICE (built-in, offline): say "Hi ESP" (beep) - a blue LISTENING card shows
+  for up to 6 s - then say one of:
     what time is it / is the Nest on / what is the temperature /
     what is the weather (today / tomorrow) / what day is it / what is the date /
     alarm on|off / chime on|off / heat on|off / A C on|off / eco on / Nest off /
@@ -58,13 +71,13 @@
     Wi-Fi      on/off, scan, pick a network, on-screen keyboard
     Bluetooth  on/off, pairing PIN; a paired phone (BLE terminal app) can
                send the same commands as the Serial Monitor
+    Voice      listen for "Hi ESP" on/off, follow-up window, Gemini status
     SD Card    info, browse, format (FAT32), USB DRIVE (card appears on the
                computer as a disk)
     Sound      VOLUME: voice, chime (5% steps, - / + / TEST; each plays a
                preview at the new level: the time spoken, the chime).
                HOURLY CHIME ON/OFF (the built-in two-note bell); QUIET HOURS
                ON/OFF, FROM / TO hour with - / + (no chime FROM:00 to TO:00)
-    Radio      placeholder (coming later)
 
   CHIME: on the hour (hh:00) unless it is in the quiet hours or the alarm
   rings that minute. Plays once; a tap doesn't stop it (it's short).
@@ -192,7 +205,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.7.0"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.8.0"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -217,6 +230,8 @@
 #include "cn_sr.h"                       // speech recognition ("Hi ESP" + commands): own copy of
                                          // the core's ESP_SR glue that keeps its memory in PSRAM
 #include "mbedtls/platform.h"            // to put HTTPS (TLS) memory in PSRAM
+#include "mbedtls/base64.h"              // Gemini Live: audio goes as base64 text
+#include "freertos/idf_additions.h"      // a task stack in PSRAM (the Gemini task)
 #include "esp_core_dump.h"               // read the last crash back at start-up
 #include "vfs_api.h"
 #if ARDUINO_USB_MODE == 0                // USB-OTG (TinyUSB): USB drive mode available
@@ -422,7 +437,7 @@ int shownHour = -1, shownSec = -1;
 
 const int SCREEN_FACE = 0, SCREEN_SETTINGS = 1, SCREEN_MENU = 2, SCREEN_SD = 3, SCREEN_WX = 4,
           SCREEN_WIFI = 5, SCREEN_KBD = 6, SCREEN_BT = 7, SCREEN_DISP = 8, SCREEN_USB = 9,
-          SCREEN_SOUND = 10;                                                            // SETTINGS = the Clock page
+          SCREEN_SOUND = 10, SCREEN_VOICE = 11;                                                            // SETTINGS = the Clock page
 int screen = SCREEN_FACE;
 unsigned long lastTouchMs = 0;
 int  editH = 0, editM = 0;
@@ -449,6 +464,17 @@ int  chimeVol = 50;                      // "chVol", %, 5% steps (the alarm has 
 bool quietOn = true;                     // "chQt"
 int  quietFrom = 22, quietTo = 7;        // "chQF" / "chQT": no chime from 22:00 until 07:00
 long lastChimeKey = -1;                  // day * 24 + hour of the last chime (never twice an hour)
+// Gemini Live assistant (Settings > Voice) - see the GEMINI section
+bool listenOn = true;                    // "listen": "Hi ESP" starts a question (push-to-talk always works)
+int  gemFollowS = 5;                     // "gemFollow": seconds to listen for a follow-up (0 = none)
+int  gemVad = 500;                       // "gemVad": mic level that counts as speech
+String gemKey, gemModel, gemLang;        // "gemKey" (never shown), "gemModel", "gemLang"
+volatile bool gemWakeReq = false, gemPtt = false, gemStopReq = false, gemTaskUp = false;
+volatile uint32_t gemPttPos = 0;         // mic position where push-to-talk began
+volatile int gemPhase = 0;               // card: 0 none, 1 listening, 2 thinking, 3 answering
+volatile bool gemAmpOn = false;          // the amp is on for Gemini's answer (others leave it on)
+volatile bool gemAmpWarm = false;        // a question just ended: amp on now
+bool srRunning = false, srPaused = false;   // the wake word engine (VOICE section)
 
 // buttons: settings screen + Nest panel
 enum { B_NONE = 0, B_DONE, B_TH_UP, B_TH_DN, B_TM_UP, B_TM_DN, B_SET,
@@ -462,7 +488,8 @@ enum { B_NONE = 0, B_DONE, B_TH_UP, B_TH_DN, B_TM_UP, B_TM_DN, B_SET,
        B_TILE_DISP, B_D_BLDN, B_D_BLUP, B_D_SLPDN, B_D_SLPUP, B_D_KWIFI, B_D_KBT, B_D_KMOT,
        B_TILE_SOUND, B_TILE_RADIO, B_C_ON, B_C_VDN, B_C_VUP, B_C_TEST,
        B_Q_ON, B_QF_UP, B_QF_DN, B_QT_UP, B_QT_DN,
-       B_V_VDN, B_V_VUP, B_V_TEST };
+       B_V_VDN, B_V_VUP, B_V_TEST,
+       B_TILE_VOICE, B_G_LISTEN, B_G_FDN, B_G_FUP };
 // settings grid: 2 columns x 4 rows of tiles; add new pages here
 const int TILE_W = 140, TILE_H = 90;
 const int TILE_X[2] = { 15, 165 };
@@ -472,7 +499,7 @@ const Btn MBTNS[] = {
   { B_TILE_CLOCK, 15, 62, TILE_W, TILE_H },  { B_TILE_DISP, 165, 62, TILE_W, TILE_H },
   { B_TILE_WX, 15, 160, TILE_W, TILE_H },    { B_TILE_WIFI, 165, 160, TILE_W, TILE_H },
   { B_TILE_BT, 15, 258, TILE_W, TILE_H },    { B_TILE_SD, 165, 258, TILE_W, TILE_H },
-  { B_TILE_SOUND, 15, 356, TILE_W, TILE_H }, // (Radio, 165 / 356: placeholder, not a button yet)
+  { B_TILE_SOUND, 15, 356, TILE_W, TILE_H }, { B_TILE_VOICE, 165, 356, TILE_W, TILE_H },
 };
 const int NMB = sizeof(MBTNS) / sizeof(MBTNS[0]);
 const Btn SBTNS[] = {                   // Clock page (portrait)
@@ -615,6 +642,7 @@ uint8_t codecRead(uint8_t reg) {
 // ampOn(): Switches the speaker amplifier (expander pin P7) on or off. Only ever called
 //   from the main task, because I2C must not be used from two tasks at once.
 void ampOn(bool on) {                   // speaker amplifier (PA_CTRL)
+  if (!on && gemAmpOn) return;           // Gemini's answer still needs it (gemService turns it off)
   if (on) expOut |= (1 << 7); else expOut &= ~(1 << 7);
   i2cWrite(EXP_ADDR, 1, expOut);
 }
@@ -747,6 +775,69 @@ void playBell() {
 }
 
 // beep pattern while alarmRinging: 4 short beeps, a pause, repeat
+// ---- Gemini's audio (see the GEMINI section): its mic copy and its answer ----
+// gemMic: 16 kHz, filled by srFill() (the wake word's own input), ~4 s in PSRAM;
+//   the Gemini task reads it from wherever it needs (0.5 s before speech began).
+// gemSpk: Gemini's 24 kHz answer, played by the beep task (gemPlayBlock) at 48 kHz.
+const uint32_t GEM_MIC_RING = 65536;     // samples (a power of two: positions may wrap)
+int16_t* gemMic = nullptr;
+volatile uint32_t gemMicHead = 0;        // samples written so far (counts up forever)
+const int GEM_SPK_RATE = 24000;
+const uint32_t GEM_SPK_RING = 24000 * 40;   // 40 s
+int16_t* gemSpk = nullptr;
+volatile uint32_t gemSpkHead = 0, gemSpkTail = 0;   // head: the Gemini task, tail: the beep task
+volatile bool gemPlaying = false, gemReplyDone = true;
+volatile bool gemFlushReq = false;       // gemSpkFlush(): the beep task drops the ring up to gemFlushTo
+volatile uint32_t gemFlushTo = 0;
+
+uint32_t gemSpkCount() {
+  uint32_t t = gemFlushReq ? gemFlushTo : gemSpkTail;
+  return (gemSpkHead + GEM_SPK_RING - t) % GEM_SPK_RING;
+}
+bool gemSpeakerBusy() { return gemPlaying || gemSpkCount() > 0; }
+// (the beep task owns the tail: asking it to flush, rather than moving the tail from
+//  another task, can't replay old audio)
+void gemSpkFlush() { gemFlushTo = gemSpkHead; gemFlushReq = true; gemPlaying = false; }
+void gemSpkPush(const int16_t* s, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    uint32_t next = (gemSpkHead + 1) % GEM_SPK_RING;
+    if (next == gemSpkTail) return;      // full: drop the rest
+    gemSpk[gemSpkHead] = s[i];
+    gemSpkHead = next;
+  }
+}
+
+// gemPlayBlock(): (beep task) plays 10 ms of Gemini's answer - each 24 kHz sample, then
+//   the halfway point to the next one, as 48 kHz stereo. Starts once 250 ms are
+//   buffered (or the answer is complete). Returns false when there is nothing to play.
+bool gemPlayBlock() {
+  if (gemFlushReq) { gemSpkTail = gemFlushTo; gemFlushReq = false; gemPlaying = false; }
+  uint32_t have = gemSpkCount();
+  if (!gemPlaying) {
+    if (have == 0 || alarmRinging || (have < GEM_SPK_RATE / 4 && !gemReplyDone)) return false;
+    gemPlaying = true;
+  }
+  if (have == 0 || alarmRinging) {       // finished (or the alarm took over)
+    gemPlaying = false;
+    for (int i = 0; i < 4; i++) i2s.write((const uint8_t*)silenceBuf, sizeof(silenceBuf));
+    return true;
+  }
+  const int N = SAMPLE_RATE / 100;       // 480 frames = 10 ms
+  static int16_t st[SAMPLE_RATE / 100 * 2];
+  static int16_t prev = 0;
+  for (int i = 0; i < N; i += 2) {
+    int16_t s = 0;
+    if (gemSpkTail != gemSpkHead) { s = gemSpk[gemSpkTail]; gemSpkTail = (gemSpkTail + 1) % GEM_SPK_RING; }
+    int16_t mid = (int16_t)(((int32_t)prev + s) / 2);
+    st[2 * i] = st[2 * i + 1] = mid;
+    st[2 * i + 2] = st[2 * i + 3] = s;
+    prev = s;
+  }
+  i2s.write((const uint8_t*)st, sizeof(st));
+  return true;
+}
+
+
 void beepTask(void*) {
   for (;;) {
     if (chimeBell && !alarmRinging) { playBell(); continue; }
@@ -792,6 +883,7 @@ void beepTask(void*) {
       previewBeeps = 0;
       continue;
     }
+    if (!alarmRinging && gemSpk && gemPlayBlock()) continue;   // Gemini's spoken answer
     if (!alarmRinging || alarmMusic) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
     while (alarmRinging && !alarmMusic) {
       for (int b = 0; b < 4 && alarmRinging && !alarmMusic; b++) { playMs(toneBuf, 100); playMs(silenceBuf, 80); }
@@ -1616,6 +1708,11 @@ void drawRadioIcons() {
   drawBtGlyph(wx + st, y, ICON_SC_BT, btOn ? C_COOL : C_RADIO_OFF);
   if (btOn && !bleSecure) drawCross(wx + st, y + 1, 10);
   drawNestIcon(wx + 2 * st, y);
+  if (voiceOn) {                         // Gemini mic: blue = "Hi ESP" on, grey = off, cross = no Gemini
+    int mx = wx + (nestConfigured() ? 3 : 2) * st;
+    drawMicGlyph(mx, y, 0.3f, listenOn && srRunning && !srPaused ? C_DATE : C_RADIO_OFF);
+    if (!gemReady()) drawCross(mx, y + 1, 10);
+  }
 }
 
 
@@ -2064,7 +2161,7 @@ void drawDigitalFace(bool land, const struct tm& t, bool known) {
 //   rings, nothing when the alarm is off - then the chime note moves up into
 //   its place.
 void drawFaceBell() {
-  int bx = ICON_X0 + (nestConfigured() ? 3 : 2) * ICON_STEP;   // (no Nest icon: take its place)
+  int bx = ICON_X0 + ((nestConfigured() ? 3 : 2) + (voiceOn ? 1 : 0)) * ICON_STEP;   // (after the Nest and mic icons, if shown)
   bool bell = alarmOn || alarmRinging;
   if (alarmRinging) { if (ringBlink()) drawAlarmBell(bx, ICON_Y0, 1.2f * ICON_SC_BELL, C_HOUR); }
   else if (alarmOn) drawAlarmBell(bx, ICON_Y0, ICON_SC_BELL, C_HOUR);
@@ -3714,6 +3811,7 @@ void drawTile(int col, int row, int id, const char* title, const char* sub) {
   int x = TILE_X[col], y = TILE_Y[row];
   bool pressed = (pressedBtn == id);
   bool soon = (id == B_TILE_RADIO);
+  if (id == B_TILE_VOICE) drawMicGlyph(x + TILE_W / 2, y + 31, 0.42f, pressed ? TFT_BLACK : (listenOn ? C_DATE : C_DIM));
   frame.fillRoundRect(x, y, TILE_W, TILE_H, 14, pressed ? C_HOUR : C_PANEL);
   uint16_t fg = pressed ? TFT_BLACK : soon ? 0x4208 : TFT_WHITE;
   int ix = x + TILE_W / 2, iy = y + 31;  // icon centre
@@ -3756,7 +3854,7 @@ void renderMenu() {
   drawTile(0, 2, B_TILE_BT, "Bluetooth", btOn ? (bleSecure ? "phone paired" : "on") : "off");
   drawTile(1, 2, B_TILE_SD, "SD Card", "files - format");
   drawTile(0, 3, B_TILE_SOUND, "Sound", chimeOn ? "chime - quiet" : "chime off");
-  drawTile(1, 3, B_TILE_RADIO, "Radio", "coming soon");
+  drawTile(1, 3, B_TILE_VOICE, "Voice", listenOn ? "Hi ESP on" : "Hi ESP off");
   frame.fillRoundRect(W / 2 - 22, H - 9, 44, 4, 2, 0x4208);  // handle: swipe up to close
   if (alarmRinging) drawRinging();
   if (!holdPush) frame.pushSprite(0, 0);
@@ -3822,6 +3920,7 @@ void renderCurrent() {
   else if (screen == SCREEN_DISP) renderDispPage();
   else if (screen == SCREEN_USB) renderUsbPage();
   else if (screen == SCREEN_SOUND) renderSoundPage();
+  else if (screen == SCREEN_VOICE) renderVoicePage();
 }
 
 // saveAlarm(): Saves alarm time and on/off to flash.
@@ -3857,6 +3956,7 @@ void pressMenu(int id) {
   if (id == B_TILE_BT)    { pressedBtn = B_NONE; openBtPage(); return; }
   if (id == B_TILE_DISP)  { pressedBtn = B_NONE; openDispPage(); return; }
   if (id == B_TILE_SOUND) { pressedBtn = B_NONE; openSoundPage(); return; }
+  if (id == B_TILE_VOICE) { pressedBtn = B_NONE; openVoicePage(); return; }
   renderMenu();
 }
 
@@ -5220,7 +5320,6 @@ void voiceBuildCommands() {
     add(VC_SET_AC + t, "set a c to " + n);     add(VC_SET_AC + t, "set the a c to " + n);
   }
 }
-bool srRunning = false, srPaused = false;
 RTC_NOINIT_ATTR uint32_t crashMagic, crashRun;   // crashes in a row (kept through a reset)
 volatile int voiceEvent = -1;            // set by the SR task: 0 wake, 1 command, 2 timeout
 volatile int voiceCmd = -1, voicePhrase = -1;
@@ -5254,6 +5353,15 @@ esp_err_t srFill(void*, void* out, size_t len, size_t* bytesRead, uint32_t) {
     o[k] = (int16_t)(((int)f[0] + f[2] + f[4]) / 3);
     sq += (int32_t)o[k] * o[k];
   }
+  if (gemMic) {                                          // Gemini's copy, DC removed
+    static int32_t dc8 = 0;
+    uint32_t h = gemMicHead;
+    for (int k = 0; k < frames; k++) {
+      dc8 += (((int32_t)o[k] << 8) - dc8) >> 10;
+      gemMic[h++ & (GEM_MIC_RING - 1)] = (int16_t)constrain((int32_t)o[k] - (dc8 >> 8), -32768, 32767);
+    }
+    gemMicHead = h;
+  }
   if (listenArmed && (long)(millis() - listenFrom) > 0 && frames && sqrtf((float)(sq / frames)) > 350) loudChunks++;
   *bytesRead = len;
   return ESP_OK;
@@ -5262,7 +5370,11 @@ esp_err_t srFill(void*, void* out, size_t len, size_t* bytesRead, uint32_t) {
 // srEvent(): ESP-SR's handler task. Only notes what happened; loop() acts on it.
 void srEvent(void*, cn_sr_event_t ev, int cmd, int phrase) {
   switch (ev) {
-    case CN_SR_EVENT_WAKEWORD: voiceEvent = 0; cn_sr_set_mode(CN_SR_MODE_COMMAND); break;   // now listen for a question
+    case CN_SR_EVENT_WAKEWORD:
+      if (!listenOn) break;                              // listening off (Settings > Voice)
+      if (gemReady()) voiceEvent = 10;                   // Gemini takes the question
+      else { voiceEvent = 0; cn_sr_set_mode(CN_SR_MODE_COMMAND); }   // offline: listen for a command
+      break;
     case CN_SR_EVENT_WAKEWORD_CHANNEL: break;             // (one mic: not sent)
     case CN_SR_EVENT_COMMAND: voiceCmd = cmd; voicePhrase = phrase; voiceEvent = 1; cn_sr_set_mode(CN_SR_MODE_WAKEWORD); break;
     case CN_SR_EVENT_TIMEOUT: voiceEvent = 2; cn_sr_set_mode(CN_SR_MODE_WAKEWORD); break;
@@ -5299,7 +5411,10 @@ void voiceResume() { if (srRunning && srPaused) { cn_sr_resume(); srPaused = fal
 // ---- voice cards: LISTENING after "Hi ESP", then the answer (approved mockup) ----
 // Same layout as the Nest notice (ring + icon, title, two lines, a bar counting
 // down); the time answer has its own: "IT'S", the big time, weekday, date.
-enum { VCARD_NONE, VCARD_LISTEN, VCARD_TIME, VCARD_NEST, VCARD_RING, VCARD_TEMP, VCARD_DAY };
+enum { VCARD_NONE, VCARD_LISTEN, VCARD_TIME, VCARD_NEST, VCARD_RING, VCARD_TEMP, VCARD_DAY, VCARD_GEM };
+void renderGemCard();
+void gemCloseCard();
+bool gemSpeakerBusy();
 int voiceCard = VCARD_NONE;
 unsigned long voiceCardStart = 0, voiceCardMs = 0;
 const unsigned long VCARD_LISTEN_MS = 6000, VCARD_ANSWER_MS = 6000;
@@ -5375,6 +5490,7 @@ void voiceNestText(NestNotice& n) {
 
 // renderVoiceCard(): Draws the card on top of everything (portrait or sideways).
 void renderVoiceCard() {
+  if (voiceCard == VCARD_GEM) { renderGemCard(); return; }
   bool side = isSideways();
   frame.fillScreen(C_BG);
   struct tm t;
@@ -5507,14 +5623,15 @@ void renderVoiceCard() {
 
 // Nest commands are sent one after another (leave Eco, set the mode, then the
 // temperature once the thermostat reports the new mode) by nestSeqService().
-struct NestStep { int type; char mode[12]; float c; char waitMode[12]; };
+struct NestStep { int type; char mode[12]; float c; char waitMode[12]; float c2; };   // c2: cool target (HEATCOOL)
 NestStep nSeq[4];
 int nSeqLen = 0, nSeqPos = 0;
 unsigned long nSeqT = 0;
-void nestSeqAdd(int type, const char* mode, float c = 0, const char* waitMode = "") {
+void nestSeqAdd(int type, const char* mode, float c = 0, const char* waitMode = "", float c2 = NAN) {
   if (nSeqLen >= 4) return;
   NestStep& st = nSeq[nSeqLen++];
   st.type = type; strlcpy(st.mode, mode, sizeof(st.mode)); st.c = c; strlcpy(st.waitMode, waitMode, sizeof(st.waitMode));
+  st.c2 = isnan(c2) ? c : c2;
 }
 void nestSeqService() {
   if (nSeqPos >= nSeqLen || cmdType != 0 || pendingSet) return;
@@ -5525,7 +5642,7 @@ void nestSeqService() {
     strlcpy(m, nest.mode, sizeof(m));
     xSemaphoreGive(nestLock);
     if (st.waitMode[0] && strcmp(m, st.waitMode) && millis() - nSeqT < 12000) return;
-    cmdHeatC = cmdCoolC = st.c;
+    cmdHeatC = st.c; cmdCoolC = st.c2;
   } else strlcpy(cmdMode, st.mode, sizeof(cmdMode));
   cmdType = st.type;
   nSeqPos++;
@@ -5750,6 +5867,19 @@ void voiceService() {
         wakeBeep = true;
         wakeAmpUntil = millis() + 250;
       }
+    } else if (ev == 10) {               // "Hi ESP" with Gemini: beep, the Gemini task listens
+      if (gemSpeakerBusy() || gemPhase == 1 || gemPtt) Serial.println("Voice: \"Hi ESP\" ignored (Gemini busy)");
+      else {
+        voiceWakes++;
+        Serial.println("Voice: \"Hi ESP\" heard - Gemini is listening");
+        gemWakeReq = true;
+        if (!alarmRinging && !chimeActive && !micAmp && !previewAmpUntil) {
+          setAlarmVolume(max(chimeVol, 30));
+          ampOn(true);
+          wakeBeep = true;
+          wakeAmpUntil = millis() + 250;
+        }
+      }
     } else if (ev == 1) {
       voiceCmds++;
       listenArmed = false;
@@ -5772,15 +5902,955 @@ void voiceService() {
   }
   if (voiceCard) {                       // card timing + live redraw (time, Nest, bar)
     static unsigned long lastCard = 0;
-    if (alarmRinging || sleeping || millis() - voiceCardStart >= voiceCardMs) voiceCardEnd();
+    if (voiceCard == VCARD_GEM) { if (alarmRinging || sleeping) gemCloseCard(); else if (millis() - lastCard >= 100) { lastCard = millis(); renderVoiceCard(); } }
+    else if (alarmRinging || sleeping || millis() - voiceCardStart >= voiceCardMs) voiceCardEnd();
     else if (millis() - lastCard >= 100) { lastCard = millis(); renderVoiceCard(); }
   }
   nestSeqService();                      // voice Nest commands, one step at a time
   if (wakeAmpUntil && millis() > wakeAmpUntil && !wakeBeep) {
     wakeAmpUntil = 0;
     if (!alarmRinging && !chimeActive && !micAmp) ampOn(false);
+    if (!gemAmpOn) setAlarmVolume(alarmVol);
+  }
+}
+
+// ============================================================================
+// GEMINI LIVE ASSISTANT (1.8.0)
+// ----------------------------------------------------------------------------
+// After "Hi ESP" - or while the clock is held / BOOT is held (push-to-talk) -
+// the question goes to Google's Gemini Live over one secure WebSocket; its
+// spoken answer plays through the speaker and its words appear on the voice
+// card. Gemini can call functions for the time, the weather, the Nest, the
+// alarm and the hourly chime. No API key or no Wi-Fi: "Hi ESP" falls back to
+// the built-in commands above (MultiNet + the clips on the SD card).
+//   key:       gemini key <key> (Google AI Studio; stored on the board, never shown)
+//   listening: Settings > Voice, or 'listen on|off' - push-to-talk always works
+//   when you stopped: 1 s below the 'vad' level (push-to-talk: when you let go)
+//   follow-ups: 'follow' seconds after an answer, no "Hi ESP" needed; they must be
+//              said to it: 1.5 x 'vad' for 0.4 s (not background talk or a TV)
+//   the mic isn't listened to while the answer plays (no echo), and "Hi ESP"
+//   is ignored then (its own voice could trigger it) - a tap stops the answer.
+// Tasks: gemTask (core 1, beside loop()) does the network and the mic; loop()
+// does I2C (amp, volume), the card and the functions (gemService) - they touch
+// the screen, the settings and the Nest queue.
+// ============================================================================
+WiFiClientSecure gemTls;
+bool gemWsOpen = false, gemSetupDone = false;
+uint32_t gemLastUse = 0;
+volatile uint32_t gemLastSound = 0;      // last time the answer was playing (loop() sets it)
+uint8_t* gemTx = nullptr;  size_t gemTxCap = 0;            // outgoing frame (PSRAM)
+char* gemMsg = nullptr;    size_t gemMsgCap = 0, gemMsgLen = 0;   // incoming message (PSRAM)
+uint8_t* gemPcm = nullptr; size_t gemPcmCap = 0;           // decoded answer audio (PSRAM)
+int16_t* gemChunk = nullptr;             // 100 ms of mic audio being sent (PSRAM)
+unsigned char* gemB64 = nullptr;         // ... as base64 (PSRAM)
+const size_t GEM_B64_CAP = 4400;
+SemaphoreHandle_t gemTextLock = nullptr;
+String gemQ, gemA;                       // the card's text: question, answer (under gemTextLock)
+String gemHeard, gemSaid;                // this turn's transcripts (Gemini task only)
+volatile uint32_t gemPhaseAt = 0;        // when gemPhase last changed
+volatile uint32_t gemListenUntil = 0;    // "Hi ESP": the listening card's bar runs out here
+bool gemRaw = false;                     // 'gemini raw': print Gemini's messages
+bool gemSaidOpen = false;                // the "gemini:" Serial line is being written
+bool gemMicOpen = false;                 // a question is being sent: answer audio now is an old one's tail
+bool gemDiscard = false;                 // a tap stopped the answer: drop its audio until the turn ends
+bool gemFollowUp = false;                // after this answer, listen a few seconds for another question
+uint32_t gemAskedAt = 0;
+enum { GS_IDLE, GS_TALKING, GS_WAITING };
+int gemState = GS_IDLE;
+// a function call handed to loop() (gemService runs it there)
+volatile bool gemToolReq = false, gemToolDone = false;
+String gemToolName, gemToolArgs, gemToolOut;
+volatile bool gemAskReq = false, gemByeReq = false;
+String gemAskText;
+const uint32_t GEM_IDLE_MS = 120000;     // close the session after 2 min unused
+const uint32_t GEM_MAX_TALK_MS = 30000;  // one question: 30 s at most
+const char* GEM_HOST = "generativelanguage.googleapis.com";
+const char* GEM_PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=";
+
+// gemReady(): a key and Wi-Fi - Gemini answers (else "Hi ESP" uses the built-in commands)
+bool gemReady() { return gemTaskUp && gemKey.length() > 0 && WiFi.status() == WL_CONNECTED; }
+// gemPttReady(): push-to-talk possible (the wake word engine feeds the mic copy)
+bool gemPttReady() { return gemReady() && srRunning && !srPaused; }
+
+void gemSetPhase(int p) { gemPhase = p; gemPhaseAt = millis(); }
+void gemSetQ(const String& q) { xSemaphoreTake(gemTextLock, portMAX_DELAY); gemQ = q; xSemaphoreGive(gemTextLock); }
+void gemSetA(const String& a, bool add) {
+  xSemaphoreTake(gemTextLock, portMAX_DELAY);
+  if (add) gemA += a; else gemA = a;
+  xSemaphoreGive(gemTextLock);
+}
+
+// gemCloseCard(): a tap on the card - stop the answer, no follow-up, card away.
+void gemCloseCard() {
+  gemStopReq = true;
+  gemPhase = 0; gemPhaseAt = millis() - 60000;
+  voiceCardEnd();
+}
+
+// ---- the mic copy ----
+// gemReadMic(): copies n samples from 'pos' (waits until they exist, 0.4 s at most -
+//   the wake word engine may be paused) and moves pos on; returns the rms.
+int gemReadMic(uint32_t& pos, int16_t* out, int n, int* peak = nullptr) {
+  uint32_t t0 = millis();
+  while ((int32_t)(gemMicHead - pos) < n) {
+    if (millis() - t0 > 400) { memset(out, 0, n * 2); pos = gemMicHead; if (peak) *peak = 0; return 0; }
+    vTaskDelay(1);
+  }
+  if (gemMicHead - pos > GEM_MIC_RING - 1600) pos = gemMicHead - n;   // fell behind: skip ahead
+  double sq = 0; int pk = 0;
+  for (int i = 0; i < n; i++) {
+    int16_t v = gemMic[pos++ & (GEM_MIC_RING - 1)];
+    out[i] = v; sq += (double)v * v;
+    if (abs(v) > pk) pk = abs(v);
+  }
+  if (peak) *peak = pk;
+  return (int)sqrt(sq / n);
+}
+
+// ---- WebSocket (RFC 6455, client side) over TLS ----
+bool gemGrow(void** buf, size_t* cap, size_t need) {     // grow a PSRAM buffer
+  if (need <= *cap) return true;
+  size_t n = need + need / 2 + 1024;
+  void* p = heap_caps_realloc(*buf, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!p) return false;
+  *buf = p; *cap = n; return true;
+}
+
+bool gemReadExact(uint8_t* b, size_t n, uint32_t toMs = 5000) {
+  size_t got = 0; uint32_t t0 = millis();
+  while (got < n) {
+    int r = gemTls.read(b + got, n - got);
+    if (r > 0) { got += r; t0 = millis(); continue; }
+    if (!gemTls.connected() || millis() - t0 > toMs) return false;
+    vTaskDelay(1);
+  }
+  return true;
+}
+
+void gemEndSaid() { if (gemSaidOpen) { Serial.println(); gemSaidOpen = false; } }
+
+void gemClose(const char* why) {
+  if (gemWsOpen) Serial.printf("Gemini: session closed (%s)\n", why);
+  gemTls.stop(); gemWsOpen = false; gemSetupDone = false; gemMsgLen = 0;
+  if (gemState != GS_TALKING) gemState = GS_IDLE;
+}
+
+bool gemSend(const uint8_t* data, size_t len, uint8_t op = 0x1) {
+  if (!gemWsOpen) return false;
+  if (!gemGrow((void**)&gemTx, &gemTxCap, len + 14)) return false;
+  size_t h = 0;
+  gemTx[h++] = 0x80 | op;
+  if (len < 126) gemTx[h++] = 0x80 | len;
+  else if (len < 65536) { gemTx[h++] = 0x80 | 126; gemTx[h++] = len >> 8; gemTx[h++] = len & 0xFF; }
+  else { gemTx[h++] = 0x80 | 127; for (int i = 7; i >= 0; i--) gemTx[h++] = (uint8_t)((uint64_t)len >> (8 * i)); }
+  uint8_t mask[4]; uint32_t m = esp_random(); memcpy(mask, &m, 4);
+  memcpy(gemTx + h, mask, 4); h += 4;
+  for (size_t i = 0; i < len; i++) gemTx[h + i] = data[i] ^ mask[i & 3];
+  size_t total = h + len, sent = 0; uint32_t t0 = millis();
+  while (sent < total) {
+    size_t w = gemTls.write(gemTx + sent, total - sent);
+    if (w > 0) { sent += w; t0 = millis(); continue; }
+    if (!gemTls.connected() || millis() - t0 > 5000) { gemClose("send failed"); return false; }
+    vTaskDelay(1);
+  }
+  return true;
+}
+bool gemSendText(const String& s) { return gemSend((const uint8_t*)s.c_str(), s.length()); }
+
+// ---- the session's instructions and functions ----
+const char* GEM_PROMPT =
+  "You are ClockNest, a friendly assistant built into a clock on the user's desk. "
+  "You speak through a small speaker, so keep answers short and conversational: one to three "
+  "sentences unless the user asks for more. Do not use lists or markdown. "
+  "Use your functions for the current time and date (get_local_time - always call it, give the "
+  "local time and do not mention the time zone unless asked), the weather where the user is "
+  "(get_weather), the home's Nest thermostat, the clock's alarm and its hourly chime. Say "
+  "temperatures as whole numbers. When asked to change something, do it, then confirm briefly.";
+
+const char* GEM_TOOLS =
+  "\"tools\":[{\"functionDeclarations\":["
+  "{\"name\":\"get_local_time\",\"description\":\"The current local date, time and time zone where the user is.\"},"
+  "{\"name\":\"get_weather\",\"description\":\"The weather where the user is: now, and a forecast for today, "
+    "tomorrow and the next days (condition, high, low, chance of rain). Temperatures in 'unit'.\"},"
+  "{\"name\":\"get_thermostat\",\"description\":\"Reads the home's Nest thermostat: room temperature, humidity, "
+    "mode, eco, whether it is heating or cooling right now, and the target temperature(s), in 'unit'.\"},"
+  "{\"name\":\"set_thermostat_mode\",\"description\":\"Sets the Nest's mode: HEAT, COOL, HEATCOOL (keep between "
+    "two targets), OFF, or ECO (energy-saving eco temperatures; any other mode turns eco off).\","
+    "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"mode\":{\"type\":\"STRING\","
+    "\"enum\":[\"HEAT\",\"COOL\",\"HEATCOOL\",\"OFF\",\"ECO\"]}},\"required\":[\"mode\"]}},"
+  "{\"name\":\"set_temperature\",\"description\":\"Sets the Nest's target temperature in its unit. In HEAT mode "
+    "give heat, in COOL mode give cool, in HEATCOOL give both. Turns eco off if it was on.\","
+    "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"heat\":{\"type\":\"NUMBER\"},\"cool\":{\"type\":\"NUMBER\"}}}},"
+  "{\"name\":\"get_alarm\",\"description\":\"The clock's alarm: on or off, and its time (24-hour).\"},"
+  "{\"name\":\"set_alarm\",\"description\":\"Turns the clock's alarm on or off and/or sets its time (24-hour "
+    "hour and minute). Setting a time turns it on unless on is given.\","
+    "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"on\":{\"type\":\"BOOLEAN\"},"
+    "\"hour\":{\"type\":\"INTEGER\"},\"minute\":{\"type\":\"INTEGER\"}}}},"
+  "{\"name\":\"set_chime\",\"description\":\"Turns the clock's hourly chime on or off.\","
+    "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"on\":{\"type\":\"BOOLEAN\"}},\"required\":[\"on\"]}}"
+  "]}]";
+
+// gemJsonSafe(): text for inside a JSON string
+String gemJsonSafe(String s) { s.replace("\\", " "); s.replace("\"", "'"); s.replace("\n", " "); return s; }
+
+bool gemConnect() {
+  if (gemKey.isEmpty()) { Serial.println("Gemini: no API key - 'gemini key <key>'"); return false; }
+  if (WiFi.status() != WL_CONNECTED) { Serial.println("Gemini: no Wi-Fi"); return false; }
+  // keep clear of NTP's name lookup (see NTP above): wait for it, 5 s at most
+  for (int i = 0; i < 50 && (!ntpOnce || (ntpQuietUntil && (long)(millis() - ntpQuietUntil) < 0)); i++) vTaskDelay(pdMS_TO_TICKS(100));
+  gemTls.stop();
+  gemTls.setCACert(GOOGLE_ROOT_CAS);
+  gemTls.setHandshakeTimeout(15);
+  uint32_t t0 = millis();
+  if (!gemTls.connect(GEM_HOST, 443)) { Serial.println("Gemini: can't connect (TLS)"); return false; }
+  uint8_t k[16]; for (int i = 0; i < 16; i += 4) { uint32_t r = esp_random(); memcpy(k + i, &r, 4); }
+  unsigned char key64[32]; size_t kl = 0;
+  mbedtls_base64_encode(key64, sizeof(key64), &kl, k, 16); key64[kl] = 0;
+  gemTls.print(String("GET ") + GEM_PATH + gemKey + " HTTP/1.1\r\nHost: " + GEM_HOST +
+               "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + (char*)key64 +
+               "\r\nSec-WebSocket-Version: 13\r\n\r\n");
+  String status, line; bool first = true;          // the HTTP answer's headers
+  uint32_t t1 = millis();
+  while (millis() - t1 < 8000) {
+    int c = gemTls.read();
+    if (c < 0) { if (!gemTls.connected()) break; vTaskDelay(1); continue; }
+    if (c == '\n') {
+      line.trim();
+      if (first) { status = line; first = false; }
+      if (line.isEmpty()) break;
+      line = "";
+    } else line += (char)c;
+  }
+  if (status.indexOf(" 101") < 0) {
+    Serial.printf("Gemini: refused: %s\n", status.length() ? status.c_str() : "(no answer)");
+    gemTls.stop(); return false;
+  }
+  gemWsOpen = true; gemSetupDone = false; gemMsgLen = 0;
+  String place = wxHaveLoc && wxPlace.length() ? " The user is in " + gemJsonSafe(wxPlace) + "." : String("");
+  String setup = String("{\"setup\":{\"model\":\"models/") + gemModel + "\","
+    "\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]},"
+    "\"systemInstruction\":{\"parts\":[{\"text\":\"" + GEM_PROMPT + place +
+      " RESPOND IN " + gemLang + ". YOU MUST RESPOND UNMISTAKABLY IN " + gemLang +
+      ", from the very first word, whatever language the audio seems to be in.\"}]},"
+    "\"realtimeInputConfig\":{\"automaticActivityDetection\":{\"disabled\":true}},"
+    "\"inputAudioTranscription\":{},\"outputAudioTranscription\":{}," + GEM_TOOLS + "}}";
+  if (!gemSendText(setup)) return false;
+  Serial.printf("Gemini: connected in %lu ms (%s)\n", millis() - t0, gemModel.c_str());
+  gemLastUse = millis();
+  return true;
+}
+
+// ---- incoming messages (JSON scanned by hand: no big document in RAM) ----
+// gemJsonString(): copies the JSON string that starts at the quote q (\uXXXX -> UTF-8)
+const char* gemJsonString(const char* q, String& out) {
+  const char* p = q + 1;
+  while (*p && *p != '"') {
+    if (*p == '\\' && p[1]) {
+      p++;
+      if (*p == 'n' || *p == 't') out += ' ';
+      else if (*p == 'u') {
+        char hx[5] = {0}; strncpy(hx, p + 1, 4);
+        uint32_t c = strtoul(hx, nullptr, 16);
+        p += 4;
+        if (c >= 0xD800 && c < 0xDC00 && p[1] == '\\' && p[2] == 'u') {   // surrogate pair
+          strncpy(hx, p + 3, 4);
+          uint32_t lo = strtoul(hx, nullptr, 16);
+          c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+          p += 6;
+        }
+        char u[5] = {0};
+        if (c < 0x80) u[0] = c;
+        else if (c < 0x800) { u[0] = 0xC0 | (c >> 6); u[1] = 0x80 | (c & 0x3F); }
+        else if (c < 0x10000) { u[0] = 0xE0 | (c >> 12); u[1] = 0x80 | ((c >> 6) & 0x3F); u[2] = 0x80 | (c & 0x3F); }
+        else { u[0] = 0xF0 | (c >> 18); u[1] = 0x80 | ((c >> 12) & 0x3F); u[2] = 0x80 | ((c >> 6) & 0x3F); u[3] = 0x80 | (c & 0x3F); }
+        out += u;
+      } else out += *p;
+    } else out += *p;
+    p++;
+  }
+  return p;
+}
+
+void gemCollect(const char* m, const char* field, String& into) {
+  const char* p = m;
+  while ((p = strstr(p, field))) {
+    const char* t = strstr(p, "\"text\"");
+    if (!t) return;
+    const char* q = strchr(t + 6, '"');
+    if (!q) return;
+    p = gemJsonString(q, into);
+  }
+}
+
+void gemPrintRaw(const char* m) {
+  Serial.printf("raw %lu: ", millis());
+  const char* p = m;
+  for (;;) {
+    const char* d = strstr(p, "\"data\"");
+    if (!d) break;
+    const char* q = strchr(d + 6, '"');
+    if (!q) break;
+    const char* e = strchr(q + 1, '"');
+    if (!e) break;
+    Serial.write((const uint8_t*)p, q + 1 - p);
+    Serial.printf("<%u chars>", (unsigned)(e - q - 1));
+    p = e;
+  }
+  Serial.println(p);
+}
+
+// gemRunInLoop(): a function Gemini asked for, run by loop() (gemService); waits 5 s at most
+String gemRunInLoop(const String& name, const String& args) {
+  gemToolName = name; gemToolArgs = args;
+  gemToolDone = false; gemToolReq = true;
+  uint32_t t0 = millis();
+  while (!gemToolDone && millis() - t0 < 5000) vTaskDelay(pdMS_TO_TICKS(5));
+  if (!gemToolDone) { gemToolReq = false; return "{\"error\":\"the clock did not answer\"}"; }
+  return gemToolOut;
+}
+
+void gemToolCall(const char* m) {
+  JsonDocument in;
+  if (deserializeJson(in, m)) { Serial.println("Gemini: unreadable toolCall"); return; }
+  JsonDocument resp;
+  JsonArray rs = resp["toolResponse"]["functionResponses"].to<JsonArray>();
+  for (JsonObject fc : in["toolCall"]["functionCalls"].as<JsonArray>()) {
+    String name = fc["name"] | "", args;
+    serializeJson(fc["args"], args);
+    String out = gemRunInLoop(name, args);
+    Serial.printf("  (%s %s -> %s)\n", name.c_str(), args == "null" ? "" : args.c_str(), out.c_str());
+    JsonObject r = rs.add<JsonObject>();
+    if (!fc["id"].isNull()) r["id"] = fc["id"];
+    r["name"] = name;
+    JsonDocument o;
+    if (deserializeJson(o, out)) o["error"] = "bad result";
+    r["response"] = o;
+  }
+  String s; serializeJson(resp, s);
+  gemSendText(s);
+}
+
+void gemHandle(char* m) {
+  if (gemRaw) { gemEndSaid(); gemPrintRaw(m); }
+  if (strstr(m, "\"setupComplete\"")) { gemSetupDone = true; Serial.println("Gemini: ready"); }
+  if (strstr(m, "\"toolCall\"")) { gemEndSaid(); gemToolCall(m); return; }
+  char* p = m;
+  while ((p = strstr(p, "\"inlineData\""))) {             // answer audio, base64
+    char* d = strstr(p, "\"data\"");
+    if (!d) break;
+    char* q = strchr(d + 6, '"');
+    if (!q) break;
+    q++;
+    char* e = strchr(q, '"');
+    if (!e) break;
+    size_t L = 0;
+    for (char* s = q; s < e; s++) if (*s != '\\') q[L++] = *s;   // (in case "/" comes escaped)
+    if (!gemMicOpen && !gemDiscard && gemGrow((void**)&gemPcm, &gemPcmCap, L * 3 / 4 + 4)) {
+      size_t olen = 0;
+      if (mbedtls_base64_decode(gemPcm, gemPcmCap, &olen, (const unsigned char*)q, L) == 0 && olen >= 2) {
+        if (gemAskedAt) { gemEndSaid(); Serial.printf("  (first answer audio after %lu ms)\n", millis() - gemAskedAt); gemAskedAt = 0; }
+        gemSpkPush((const int16_t*)gemPcm, olen / 2);
+        gemReplyDone = false;
+      }
+    }
+    p = e + 1;
+  }
+  gemCollect(m, "\"inputTranscription\"", gemHeard);
+  size_t had = gemSaid.length();
+  gemCollect(m, "\"outputTranscription\"", gemSaid);
+  if (gemSaid.length() > had && !gemDiscard && !gemMicOpen) {
+    String add = gemSaid.substring(had);
+    if (!gemSaidOpen) {                                   // first words of the answer
+      gemHeard.trim();
+      if (gemHeard.length()) { Serial.printf("you:    %s\n", gemHeard.c_str()); gemSetQ(gemHeard); }
+      Serial.print("gemini: ");
+      gemSaidOpen = true;
+      add.trim();
+      gemSetA(add, false);
+    } else gemSetA(add, true);
+    Serial.print(add);
+    if (gemPhase == 2) gemSetPhase(3);
+  }
+  if (strstr(m, "\"interrupted\"")) gemSpkFlush();
+  if (strstr(m, "\"turnComplete\"")) {
+    gemReplyDone = true;
+    gemEndSaid();
+    gemHeard.trim();
+    if (gemHeard.length()) { Serial.printf("you:    %s\n", gemHeard.c_str()); gemSetQ(gemHeard); }
+    gemHeard = ""; gemSaid = "";
+    gemDiscard = false;
+    if (gemState == GS_WAITING) gemState = GS_IDLE;
+    if (gemPhase == 2) gemSetPhase(3);                    // (an answer without words)
+  }
+  if (strstr(m, "\"goAway\"")) Serial.println("Gemini: the server will end this session soon");
+}
+
+void gemPoll() {
+  if (!gemWsOpen) return;
+  if (!gemTls.connected()) { gemClose("connection lost"); return; }
+  while (gemWsOpen && gemTls.available() >= 2) {
+    uint8_t h[2];
+    if (!gemReadExact(h, 2)) { gemClose("read failed"); return; }
+    bool fin = h[0] & 0x80; uint8_t op = h[0] & 0x0F;
+    uint64_t len = h[1] & 0x7F;
+    if (len == 126) { uint8_t b[2]; if (!gemReadExact(b, 2)) { gemClose("read failed"); return; } len = (b[0] << 8) | b[1]; }
+    else if (len == 127) { uint8_t b[8]; if (!gemReadExact(b, 8)) { gemClose("read failed"); return; }
+      len = 0; for (int i = 0; i < 8; i++) len = (len << 8) | b[i]; }
+    uint8_t mk[4] = {0}; bool masked = h[1] & 0x80;
+    if (masked && !gemReadExact(mk, 4)) { gemClose("read failed"); return; }
+    if (op >= 0x8) {                                      // control frame (<= 125 bytes)
+      uint8_t c[128]; size_t n = len > 125 ? 125 : len;
+      if (!gemReadExact(c, n)) { gemClose("read failed"); return; }
+      c[n] = 0;
+      if (op == 0x9) gemSend(c, n, 0xA);                  // ping -> pong
+      else if (op == 0x8) {                               // close: code + reason
+        int code = n >= 2 ? (c[0] << 8) | c[1] : 0;
+        Serial.printf("Gemini: closed by the server (%d) %s\n", code, n > 2 ? (const char*)c + 2 : "");
+        gemClose("server");
+      }
+      continue;
+    }
+    if (len > 4 * 1024 * 1024 || !gemGrow((void**)&gemMsg, &gemMsgCap, gemMsgLen + len + 1)) { gemClose("message too big"); return; }
+    if (!gemReadExact((uint8_t*)gemMsg + gemMsgLen, len)) { gemClose("read failed"); return; }
+    if (masked) for (size_t i = 0; i < len; i++) gemMsg[gemMsgLen + i] ^= mk[i & 3];
+    gemMsgLen += len;
+    if (fin) { gemMsg[gemMsgLen] = 0; gemHandle(gemMsg); gemMsgLen = 0; }
+  }
+}
+
+bool gemSession() {
+  if (gemWsOpen && gemSetupDone) return true;
+  if (!gemWsOpen && !gemConnect()) return false;
+  uint32_t t0 = millis();
+  while (gemWsOpen && !gemSetupDone && millis() - t0 < 8000) { gemPoll(); vTaskDelay(pdMS_TO_TICKS(2)); }
+  if (!gemSetupDone) { Serial.println("Gemini: setup didn't complete"); gemClose("setup"); return false; }
+  return true;
+}
+
+// gemFail(): couldn't reach Gemini - say so on the card
+void gemFail() {
+  gemSetQ(""); gemSetA("I can't reach Gemini right now.", false);
+  gemSetPhase(3);
+  gemFollowUp = false;
+}
+
+// ---- questions ----
+void gemSendAudio(const int16_t* pcm, int n) {
+  static String js;
+  size_t ol = 0;
+  mbedtls_base64_encode(gemB64, GEM_B64_CAP, &ol, (const unsigned char*)pcm, n * 2);
+  gemB64[ol] = 0;
+  js = "{\"realtimeInput\":{\"audio\":{\"data\":\"";
+  js += (const char*)gemB64;
+  js += "\",\"mimeType\":\"audio/pcm;rate=16000\"}}}";
+  gemSendText(js);
+}
+
+void gemStartTurn() {                    // a question begins
+  gemSpkFlush(); gemReplyDone = true;    // cut off the answer if one was playing
+  gemMicOpen = true; gemDiscard = false;
+  gemSendText("{\"realtimeInput\":{\"activityStart\":{}}}");
+  gemEndSaid();
+  gemHeard = ""; gemSaid = "";
+  gemSetQ(""); gemSetA("", false);
+  gemState = GS_TALKING;
+  gemSetPhase(1);
+}
+
+void gemEndTurn(uint32_t t0, int peak) { // the question is complete
+  gemSendText("{\"realtimeInput\":{\"activityEnd\":{}}}");
+  gemMicOpen = false;
+  gemAmpWarm = true;                     // amp awake before the answer: no clipped start
+  gemAskedAt = millis();
+  Serial.printf("Gemini: thinking... (%.1f s of audio, peak %d)\n", (millis() - t0) / 1000.0, peak);
+  gemState = GS_WAITING; gemLastUse = millis();
+  gemFollowUp = true;
+  gemWakeReq = false;                    // ("Hi ESP" said during the question: ignore)
+  if (!gemStopReq) gemSetPhase(2);       // (a tap closed the card: gemTask drops the answer)
+}
+
+// gemTalk(): push-to-talk - stream the mic (from the press) until it's let go
+void gemTalk() {
+  gemFollowUp = false;
+  gemSpkFlush(); gemReplyDone = true;
+  gemSetQ(""); gemSetA("", false);
+  gemListenUntil = 0;
+  gemSetPhase(1);
+  Serial.println("Gemini: listening (push-to-talk)");
+  uint32_t pos = gemPttPos;
+  if (!gemSession()) { while (gemPtt) vTaskDelay(pdMS_TO_TICKS(10)); gemFail(); return; }
+  gemStartTurn();
+  int16_t* pcm = gemChunk;               // 100 ms at 16 kHz
+  uint32_t t0 = millis(); int peak = 0, pk;
+  while (gemPtt && gemWsOpen && !gemStopReq && millis() - t0 < GEM_MAX_TALK_MS) {
+    gemReadMic(pos, pcm, 1600, &pk); peak = max(peak, pk);
+    gemSendAudio(pcm, 1600);
+    gemPoll();
+  }
+  gemEndTurn(t0, peak);
+  while (gemPtt) vTaskDelay(pdMS_TO_TICKS(10));
+}
+
+// gemListen(): hands-free - waits up to waitMs (of audio from pos) for speech, then sends it
+//   (from 0.5 s before it began) until 1 s below the vad level. A follow-up must be louder
+//   and longer, and gives way to answer audio still arriving. True if a question went out.
+bool gemListen(uint32_t pos, uint32_t waitMs, bool followUpWait) {
+  int16_t* pcm = gemChunk;               // 100 ms
+  const uint32_t from = pos;
+  int loud = 0;
+  int level = followUpWait ? gemVad * 3 / 2 : gemVad;
+  for (;;) {                             // 1. wait for speech
+    if (gemPtt || gemWakeReq || gemStopReq) return false;
+    int rms = gemReadMic(pos, pcm, 1600);
+    gemPoll();
+    if (followUpWait && gemSpeakerBusy()) { gemFollowUp = true; return false; }
+    if (rms > level) { if (++loud >= (followUpWait ? 4 : 2)) break; } else loud = 0;
+    if ((pos - from) / 16 > waitMs) return false;
+  }
+  pos -= min<uint32_t>(pos - from, 8000);   // back up 0.5 s: the first syllable too
+  if (!gemSession()) { gemFail(); return false; }
+  gemStartTurn();
+  uint32_t t0 = millis(); int peak = 0, quiet = 0, pk;
+  while (gemWsOpen && !gemStopReq && millis() - t0 < GEM_MAX_TALK_MS) {   // 2. send it until 1 s of quiet
+    int rms = gemReadMic(pos, pcm, 1600, &pk); peak = max(peak, pk);
+    gemSendAudio(pcm, 1600);
+    gemPoll();
+    if (rms > gemVad) quiet = 0; else if (++quiet >= 10) break;
+  }
+  gemEndTurn(t0, peak);
+  return true;
+}
+
+// gemOnWake(): "Hi ESP" (the beep is loop()'s) - listen for the question
+void gemOnWake() {
+  gemFollowUp = false;
+  gemSpkFlush();
+  gemSetQ(""); gemSetA("", false);
+  gemListenUntil = millis() + 6300;
+  gemSetPhase(1);
+  uint32_t pos = gemMicHead + 16000 * 3 / 10;   // after the beep
+  if (!gemSession()) { gemFail(); return; }     // (connects while you talk: the ring keeps it)
+  if (!gemListen(pos, 6000, false)) { Serial.println("Gemini: no question heard"); gemSetPhase(0); }
+}
+
+// gemAsk(): a typed question ('ask ...'), answered out loud
+void gemAsk(const String& text) {
+  if (!gemSession()) { gemFail(); return; }
+  gemSpkFlush();
+  gemEndSaid(); gemHeard = ""; gemSaid = ""; gemDiscard = false;
+  gemSetQ(text); gemSetA("", false);
+  gemSendText(String("{\"clientContent\":{\"turns\":[{\"role\":\"user\",\"parts\":[{\"text\":\"") +
+              gemJsonSafe(text) + "\"}]}],\"turnComplete\":true}}");
+  gemAmpWarm = true;
+  gemAskedAt = millis();
+  gemState = GS_WAITING; gemLastUse = millis();
+  gemSetPhase(2);
+}
+
+// gemTask(): the Gemini side - requests from loop(), the session, follow-ups
+void gemTask(void*) {
+  gemTaskUp = true;
+  for (;;) {
+    if (gemStopReq) {                    // a tap closed the card
+      gemStopReq = false;
+      gemSpkFlush();
+      gemFollowUp = false;
+      if (gemState == GS_WAITING) gemDiscard = true;   // the rest of this answer isn't played
+      gemSetPhase(0); gemPhaseAt = millis() - 60000;
+    }
+    if (gemByeReq) { gemByeReq = false; gemClose("bye"); }
+    if (gemAskReq) { gemAskReq = false; gemAsk(gemAskText); }
+    if (gemWakeReq) { gemWakeReq = false; gemOnWake(); }
+    else if (gemPtt) gemTalk();
+    else if (gemFollowUp && gemFollowS > 0 && gemState == GS_IDLE && !gemSpeakerBusy() && millis() - gemLastSound > 600) {
+      gemFollowUp = false;               // the answer has played: listen for a follow-up
+      Serial.println("Gemini: (listening for a follow-up)");
+      gemListen(gemMicHead, gemFollowS * 1000, true);
+    }
+    gemPoll();
+    if (gemWsOpen && gemSpeakerBusy()) gemLastUse = millis();
+    if (gemWsOpen && gemState == GS_IDLE && !gemFollowUp && millis() - gemLastUse > GEM_IDLE_MS) gemClose("idle");
+    // the conversation is over (answer played, no follow-up pending): the card can go
+    if (gemPhase == 3 && gemState == GS_IDLE && !gemSpeakerBusy() && (!gemFollowUp || gemFollowS == 0)) {
+      gemFollowUp = false;
+      gemSetPhase(0);
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+// ---- functions Gemini may call (run by loop(): screen, settings, Nest queue) ----
+String gemTool(const String& name, const String& args) {
+  JsonDocument in;
+  deserializeJson(in, args);
+  JsonDocument out;
+  JsonObject o = out.to<JsonObject>();
+  static const char* DN[7] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+  NestState st;
+  xSemaphoreTake(nestLock, portMAX_DELAY);
+  st = nest;
+  xSemaphoreGive(nestLock);
+  bool f = st.scaleF, eco = !strcmp(st.eco, "MANUAL_ECO");
+  if (name == "get_local_time") {
+    struct tm t;
+    if (!nowLocal(t)) o["error"] = "the clock isn't set yet";
+    else {
+      char b[48];
+      strftime(b, sizeof(b), "%I:%M %p", &t); o["time"] = String(b[0] == '0' ? b + 1 : b);
+      strftime(b, sizeof(b), "%A, %B %d, %Y", &t); o["date"] = String(b);
+      strftime(b, sizeof(b), "%Z", &t); o["time_zone"] = String(b);
+    }
+  } else if (name == "get_weather") {
+    WxState w;
+    xSemaphoreTake(nestLock, portMAX_DELAY);
+    w = wx;
+    xSemaphoreGive(nestLock);
+    if (!w.valid) o["error"] = wxHaveLoc ? "no weather reading yet" : "no place set (Settings > Weather)";
+    else {
+      bool wf = panelUnitsF();
+      o["unit"] = wf ? "F" : "C";
+      if (wxPlace.length()) o["place"] = wxPlace;
+      JsonObject now = o["now"].to<JsonObject>();
+      now["temperature"] = (int)lroundf(cToShown(w.curC, wf));
+      now["condition"] = wxText(w.curCode);
+      if (w.curHum >= 0) now["humidity_percent"] = w.curHum;
+      now["wind_kmh"] = (int)lroundf(w.windKmh);
+      JsonArray days = o["days"].to<JsonArray>();
+      for (int i = 0; i < w.n; i++) {
+        JsonObject d = days.add<JsonObject>();
+        d["day"] = i == 0 ? "today" : i == 1 ? "tomorrow" : DN[w.wday[i] % 7];
+        d["weekday"] = DN[w.wday[i] % 7];
+        d["condition"] = wxText(w.code[i]);
+        d["high"] = (int)lroundf(cToShown(w.hiC[i], wf));
+        d["low"] = (int)lroundf(cToShown(w.loC[i], wf));
+        if (w.pop[i] >= 0) d["rain_chance_percent"] = w.pop[i];
+      }
+    }
+  } else if (name == "get_thermostat" || name == "set_thermostat_mode" || name == "set_temperature") {
+    if (!nestConfigured()) o["error"] = "the Nest isn't set up on this clock";
+    else if (!st.valid) o["error"] = "no Nest reading yet";
+    else if (name == "get_thermostat") {
+      o["unit"] = f ? "F" : "C";
+      o["room_temperature"] = (int)lroundf(cToShown(st.ambientC, f));
+      if (st.humidity >= 0) o["humidity_percent"] = st.humidity;
+      o["mode"] = st.mode;
+      o["eco"] = eco;
+      o["running_now"] = st.hvac;
+      if (!eco) {
+        if (!strcmp(st.mode, "HEAT") || !strcmp(st.mode, "HEATCOOL")) o["heat_target"] = (int)lroundf(cToShown(st.heatC, f));
+        if (!strcmp(st.mode, "COOL") || !strcmp(st.mode, "HEATCOOL")) o["cool_target"] = (int)lroundf(cToShown(st.coolC, f));
+      }
+    } else {
+      if (nSeqPos >= nSeqLen) { nSeqLen = nSeqPos = 0; nSeqT = millis(); }   // (else add to the queue)
+      if (name == "set_thermostat_mode") {
+        String m = in["mode"] | ""; m.toUpperCase();
+        if (m == "ECO") nestSeqAdd(3, "MANUAL_ECO");
+        else if (m == "HEAT" || m == "COOL" || m == "HEATCOOL" || m == "OFF") {
+          if (eco) nestSeqAdd(3, "OFF");
+          nestSeqAdd(2, m.c_str());
+        } else o["error"] = "unknown mode " + m;
+      } else {                           // set_temperature
+        bool hasH = !in["heat"].isNull(), hasC = !in["cool"].isNull();
+        float h = shownToC(in["heat"] | 0.0f, f), c = shownToC(in["cool"] | 0.0f, f);
+        if (!strcmp(st.mode, "HEAT") && hasH) { if (eco) nestSeqAdd(3, "OFF"); nestSeqAdd(1, "", h, "HEAT"); }
+        else if (!strcmp(st.mode, "COOL") && hasC) { if (eco) nestSeqAdd(3, "OFF"); nestSeqAdd(1, "", c, "COOL"); }
+        else if (!strcmp(st.mode, "HEATCOOL") && (hasH || hasC)) {
+          if (eco) nestSeqAdd(3, "OFF");
+          nestSeqAdd(1, "", hasH ? h : st.heatC, "HEATCOOL", hasC ? c : st.coolC);
+        } else if (!strcmp(st.mode, "OFF")) o["error"] = "the thermostat is off - set a mode first";
+        else o["error"] = String("give ") + (!strcmp(st.mode, "HEAT") ? "heat" : !strcmp(st.mode, "COOL") ? "cool" : "heat and cool") + " for mode " + st.mode;
+      }
+      if (o["error"].isNull()) { o["done"] = true; o["note"] = "sent to the thermostat; it updates in a few seconds"; }
+    }
+  } else if (name == "get_alarm" || name == "set_alarm") {
+    if (name == "set_alarm") {
+      bool hasT = !in["hour"].isNull() || !in["minute"].isNull();
+      if (!in["hour"].isNull()) alarmH = constrain((int)(in["hour"] | 0), 0, 23);
+      if (!in["minute"].isNull()) alarmM = constrain((int)(in["minute"] | 0), 0, 59);
+      if (!in["on"].isNull()) alarmOn = in["on"] | false;
+      else if (hasT) alarmOn = true;
+      saveAlarm();
+      o["done"] = true;
+    }
+    char b[8]; snprintf(b, sizeof(b), "%02d:%02d", alarmH, alarmM);
+    o["on"] = alarmOn; o["time"] = b;
+  } else if (name == "set_chime") {
+    chimeOn = in["on"] | chimeOn;
+    prefs.putBool("chOn", chimeOn);
+    o["done"] = true; o["chime_on"] = chimeOn;
+    if (chimeOn) o["quiet_hours"] = quietOn ? String(quietFrom) + ":00 to " + String(quietTo) + ":00" : String("none");
+  } else o["error"] = "unknown function " + name;
+  String s; serializeJson(out, s);
+  return s;
+}
+
+// gemService(): every loop() - functions, the speaker amp + voice volume, and the card
+void gemService() {
+  if (!gemTaskUp) return;
+  if (gemToolReq) { gemToolReq = false; gemToolOut = gemTool(gemToolName, gemToolArgs); gemToolDone = true; }
+  // amp + voice volume while the answer plays (and from the end of a question); off 10 s
+  // after the last sound (switching it off pops - not inside the follow-up window)
+  static unsigned long lastAssert = 0;
+  bool busy = gemSpeakerBusy();
+  if (busy || gemAmpWarm) {
+    gemLastSound = millis();
+    gemAmpWarm = false;
+    if (!alarmRinging && (!gemAmpOn || millis() - lastAssert > 300)) {   // (others may have changed them)
+      lastAssert = millis();
+      setAlarmVolume(voiceVol);
+      ampOn(true);
+      gemAmpOn = true;
+    }
+  } else if (gemAmpOn && millis() - gemLastSound > 10000) {
+    gemAmpOn = false;
+    if (!alarmRinging && !chimeActive && !micAmp && !speakPlaying) ampOn(false);
     setAlarmVolume(alarmVol);
   }
+  // the card: on while Gemini listens, thinks or talks; away a few seconds after
+  int ph = gemPhase;
+  if (ph > 0 || busy) {
+    lastTouchMs = millis();              // no sleeping in the middle of it
+    if (voiceCard != VCARD_GEM && !alarmRinging && !sleeping) voiceCardShow(VCARD_GEM, 24UL * 3600000UL);
+  } else if (voiceCard == VCARD_GEM) {
+    xSemaphoreTake(gemTextLock, portMAX_DELAY);
+    bool answered = gemA.length() > 0;
+    xSemaphoreGive(gemTextLock);
+    if (millis() - gemPhaseAt > (answered ? 4000UL : 800UL)) voiceCardEnd();
+  }
+}
+
+// ---- the card (approved mockups): LISTENING, then the question + the answer as spoken ----
+// gemAscii(): the card's fonts are ASCII: curly quotes, dashes, ellipsis -> plain; the
+//   degree sign -> '*' (drawFit draws it as a small circle); other characters dropped.
+String gemAscii(const String& s) {
+  String o;
+  for (int i = 0; i < (int)s.length(); i++) {
+    uint8_t c = s[i];
+    if (c == '*') continue;
+    if (c < 0x80) { o += (char)c; continue; }
+    uint32_t u = 0; int n = 0;
+    if ((c & 0xE0) == 0xC0) { u = c & 0x1F; n = 1; } else if ((c & 0xF0) == 0xE0) { u = c & 0x0F; n = 2; } else if ((c & 0xF8) == 0xF0) { u = c & 0x07; n = 3; }
+    for (int k = 0; k < n && i + 1 < (int)s.length(); k++) u = (u << 6) | (s[++i] & 0x3F);
+    if (u == 0x2018 || u == 0x2019) o += '\'';
+    else if (u == 0x201C || u == 0x201D) o += '"';
+    else if (u == 0x2013 || u == 0x2014) o += '-';
+    else if (u == 0x2026) o += "...";
+    else if (u == 0xB0) o += '*';
+    else if (u == 0xA0) o += ' ';
+  }
+  return o;
+}
+
+// gemWrap(): splits text into lines no wider than maxW (in the current font)
+void gemWrap(const String& s, int maxW, std::vector<String>& out) {
+  out.clear();
+  String line, word;
+  for (int i = 0; i <= (int)s.length(); i++) {
+    char c = i < (int)s.length() ? s[i] : ' ';
+    if (c != ' ') { word += c; continue; }
+    if (!word.length()) continue;
+    String t = line.length() ? line + " " + word : word;
+    if (frame.textWidth(t) <= maxW) line = t;
+    else {
+      if (line.length()) out.push_back(line);
+      line = word;
+      while (line.length() > 1 && frame.textWidth(line) > maxW) {   // a very long word: split it
+        int k = line.length() - 1;
+        while (k > 1 && frame.textWidth(line.substring(0, k)) > maxW) k--;
+        out.push_back(line.substring(0, k));
+        line = line.substring(k);
+      }
+    }
+    word = "";
+  }
+  if (line.length()) out.push_back(line);
+}
+
+// renderGemCard(): the Gemini card, upright or sideways
+void renderGemCard() {
+  bool side = isSideways();
+  frame.fillScreen(C_BG);
+  struct tm t;
+  char hm[8] = "--:--";
+  if (nowLocal(t)) snprintf(hm, sizeof(hm), "%02d:%02d", t.tm_hour, t.tm_min);
+  frame.setFont(&fonts::DejaVu24);
+  frame.setTextColor(C_DIM);
+  frame.setTextDatum(side ? middle_right : middle_center);
+  frame.drawString(hm, side ? W - 20 : W / 2, side ? 34 : 40);
+  int ph = gemPhase;
+  if (ph == 1) {                         // LISTENING (ring with the microphone)
+    int cx = side ? 120 : W / 2, cy = side ? 160 : 170, r = side ? 70 : 62;
+    frame.fillArc(cx, cy, r, r - 6, 0, 360, C_DATE);
+    drawMicGlyph(cx, cy, side ? 0.95f : 0.85f, C_DATE);
+    int tx = side ? 230 : W / 2, maxW = side ? W - 242 : W - 24;
+    drawFit("LISTENING", tx, side ? 140 : 290, maxW, !side, C_DATE, &fonts::DejaVu40, &fonts::DejaVu24, &fonts::DejaVu18);
+    drawFit("Ask me anything", tx, side ? 186 : 336, maxW, !side, C_LABEL, &fonts::DejaVu24, &fonts::DejaVu18, &fonts::DejaVu12);
+    drawFit(gemPtt ? "let go when you're done" : "it notices when you stop", tx, side ? 222 : 370, maxW, !side, C_DIM,
+            &fonts::DejaVu18, &fonts::DejaVu12, nullptr);
+    uint32_t until = gemListenUntil;
+    if (until && !gemPtt) {              // the time left to start talking
+      long left = (long)(until - millis());
+      int bx = side ? 60 : 40, by = side ? 290 : 440, bw = side ? 360 : 240;
+      frame.fillRect(bx, by, bw, 4, C_PANEL);
+      if (left > 0) frame.fillRect(bx, by, (int)(bw * min(left, 6300L) / 6300), 4, C_DIM);
+    }
+    frame.pushSprite(0, 0);
+    return;
+  }
+  // the question and the answer
+  String q, a;
+  xSemaphoreTake(gemTextLock, portMAX_DELAY);
+  q = gemQ; a = gemA;
+  xSemaphoreGive(gemTextLock);
+  q = gemAscii(q); a = gemAscii(a);
+  int rx = side ? 36 : 40, ry = side ? 40 : 96;          // small ring with a sound wave
+  frame.fillArc(rx, ry, 18, 15, 0, 360, C_HOUR);
+  frame.drawWideLine(rx - 9, ry, rx - 5, ry - 6, 2.0f, C_HOUR);
+  frame.drawWideLine(rx - 5, ry - 6, rx - 1, ry + 6, 2.0f, C_HOUR);
+  frame.drawWideLine(rx - 1, ry + 6, rx + 3, ry - 4, 2.0f, C_HOUR);
+  frame.drawWideLine(rx + 3, ry - 4, rx + 7, ry, 2.0f, C_HOUR);
+  int qx = side ? 64 : 68, qw = side ? W - 64 - 110 : W - qx - 12;
+  frame.setFont(&fonts::DejaVu12);
+  frame.setTextColor(C_DIM);
+  frame.setTextDatum(middle_left);
+  frame.drawString("you asked", qx, side ? 28 : 88);
+  frame.setFont(&fonts::DejaVu18);
+  frame.setTextColor(0xC618);
+  frame.drawString(fitText(q.length() ? "\"" + q + "\"" : String("..."), qw, false), qx, side ? 52 : 112);
+  int lineY = side ? 72 : 134;
+  frame.drawFastHLine(20, lineY, W - 40, 0x31A6);
+  frame.setFont(&fonts::DejaVu24);
+  int y0 = side ? 104 : 176, step = 32, rows = side ? 6 : 7;
+  if (!a.length()) drawFit(ph == 2 ? "thinking..." : "", 20, y0, W - 40, false, C_DIM, &fonts::DejaVu24, nullptr, nullptr);
+  else {
+    std::vector<String> lines;
+    gemWrap(a, W - 40, lines);
+    int first = max(0, (int)lines.size() - rows);        // a long answer: the latest lines
+    for (int i = first; i < (int)lines.size(); i++)
+      drawFit(lines[i], 20, y0 + (i - first) * step, W - 40, false, TFT_WHITE, &fonts::DejaVu24, nullptr, nullptr);
+  }
+  if (gemSpeakerBusy()) {                // speaking: five amber bars moving
+    int bx = W / 2 - 26, base = side ? 300 : 434;
+    for (int i = 0; i < 5; i++) {
+      float ph2 = millis() / 140.0f + i * 1.3f;
+      int h = 10 + (int)(9 * (1 + sinf(ph2)));
+      frame.fillRoundRect(bx + i * 12, base - h, 6, h, 2, C_HOUR);
+    }
+  }
+  frame.setFont(&fonts::DejaVu12);
+  frame.setTextColor(0x630C);
+  frame.setTextDatum(middle_center);
+  if (!side) frame.drawString("tap to close", W / 2, 462);
+  frame.pushSprite(0, 0);
+}
+
+// ---- Settings > Voice (approved mockup): listening on/off, follow-up window, status ----
+const Btn VOICEBTNS[] = {
+  { B_BACK, 10, 8, 96, 44 },
+  { B_G_LISTEN, 222, 70, 76, 40 },
+  { B_G_FDN, 140, 128, 48, 40 }, { B_G_FUP, 250, 128, 48, 40 },
+};
+const int NVOICEB = sizeof(VOICEBTNS) / sizeof(VOICEBTNS[0]);
+
+// gemStatus(): the assistant's state in a few words, and its colour
+String gemStatus(uint16_t& col) {
+  if (!gemKey.length()) { col = C_BAD; return "no API key"; }
+  if (WiFi.status() != WL_CONNECTED) { col = C_BAD; return "no Wi-Fi"; }
+  col = C_OK;
+  return "Gemini ready";
+}
+
+void renderVoicePage() {
+  frame.fillScreen(C_BG);
+  drawPageHeader("Voice", false, false);
+  frame.drawRoundRect(10, 60, 300, 150, 12, C_WINRIM);
+  frame.setFont(&fonts::DejaVu18);
+  frame.setTextColor(C_LABEL);
+  frame.setTextDatum(middle_left);
+  frame.drawString("LISTEN FOR \"HI ESP\"", 22, 90);
+  const Btn* b = findBtn(VOICEBTNS, NVOICEB, B_G_LISTEN);
+  drawPageBtn(b->x, b->y, b->w, b->h, B_G_LISTEN, listenOn ? "ON" : "OFF", listenOn ? C_OK : C_PANEL,
+              listenOn ? TFT_BLACK : TFT_WHITE, true);
+  frame.drawFastHLine(22, 118, 276, 0x31A6);
+  frame.setFont(&fonts::DejaVu18);
+  frame.setTextColor(C_LABEL);
+  frame.setTextDatum(middle_left);
+  frame.drawString("FOLLOW-UP", 22, 148);
+  b = findBtn(VOICEBTNS, NVOICEB, B_G_FDN);
+  drawPageBtn(b->x, b->y, b->w, b->h, B_G_FDN, "-", C_PANEL, TFT_WHITE, true);
+  b = findBtn(VOICEBTNS, NVOICEB, B_G_FUP);
+  drawPageBtn(b->x, b->y, b->w, b->h, B_G_FUP, "+", C_PANEL, TFT_WHITE, true);
+  char fb[8];
+  snprintf(fb, sizeof(fb), "%d s", gemFollowS);
+  drawFit(gemFollowS ? String(fb) : String("OFF"), 219, 148, 56, true, gemFollowS ? TFT_WHITE : C_DIM,
+          &fonts::DejaVu24, &fonts::DejaVu18, nullptr);
+  frame.setFont(&fonts::DejaVu12);
+  frame.setTextColor(C_DIM);
+  frame.setTextDatum(middle_left);
+  frame.drawString("push-to-talk always works: hold the clock", 22, 190);
+
+  frame.drawRoundRect(10, 222, 300, 118, 12, C_WINRIM);
+  frame.setFont(&fonts::DejaVu18);
+  frame.setTextColor(C_LABEL);
+  frame.drawString("ASSISTANT", 22, 254);
+  uint16_t sc;
+  String s = gemStatus(sc);
+  frame.setTextColor(sc);
+  frame.setTextDatum(middle_right);
+  frame.drawString(s, 298, 254);
+  frame.setFont(&fonts::DejaVu12);
+  frame.setTextColor(C_DIM);
+  frame.setTextDatum(middle_left);
+  frame.drawString(fitText(gemKey.length() ? "key set - model " + gemModel : String("Serial / phone: gemini key <key>"), 276, false), 22, 288);
+  frame.drawString("offline: built-in commands only", 22, 318);
+  frame.setTextDatum(middle_center);
+  frame.drawString("voice volume stays on the Sound page", 160, 412);
+  if (alarmRinging) drawRinging();
+  frame.pushSprite(0, 0);
+}
+
+void openVoicePage() { screen = SCREEN_VOICE; lastTouchMs = millis(); renderVoicePage(); }
+
+void pressVoice(int id) {
+  switch (id) {
+    case B_BACK: pressedBtn = B_NONE; openSettings(); return;
+    case B_G_LISTEN:
+      listenOn = !listenOn;
+      prefs.putBool("listen", listenOn);
+      if (listenOn && !voiceOn) { voiceOn = true; prefs.putBool("voice", true); voiceStart(); voiceResume(); }
+      break;
+    case B_G_FDN: gemFollowS = max(0, gemFollowS - 1); prefs.putInt("gemFollow", gemFollowS); break;
+    case B_G_FUP: gemFollowS = min(10, gemFollowS + 1); prefs.putInt("gemFollow", gemFollowS); break;
+  }
+  renderVoicePage();
+}
+
+// gemSetup(): (setup) settings, buffers and the task
+void gemSetup() {
+  listenOn   = prefs.getBool("listen", true);
+  gemFollowS = constrain(prefs.getInt("gemFollow", 5), 0, 10);
+  gemVad     = constrain(prefs.getInt("gemVad", 500), 50, 20000);
+  gemKey     = prefs.getString("gemKey", "");
+  gemModel   = prefs.getString("gemModel", "gemini-3.8-live");
+  gemLang    = prefs.getString("gemLang", "English");
+  if (gemKey.isEmpty()) {                // the key typed into WS35_GeminiLive, if any
+    Preferences gl;
+    if (gl.begin("gemlive", true)) { gemKey = gl.getString("key", ""); gl.end(); }
+    if (gemKey.length()) { prefs.putString("gemKey", gemKey); Serial.println("Gemini: using the key saved by WS35_GeminiLive"); }
+  }
+  pinMode(0, INPUT_PULLUP);              // BOOT = push-to-talk
+  gemTextLock = xSemaphoreCreateMutex();
+  gemMic = (int16_t*)heap_caps_calloc(GEM_MIC_RING, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  gemSpk = (int16_t*)heap_caps_malloc(GEM_SPK_RING * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  gemChunk = (int16_t*)heap_caps_malloc(1600 * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  gemB64 = (unsigned char*)heap_caps_malloc(GEM_B64_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!gemMic || !gemSpk || !gemChunk || !gemB64 || !audioOk) { Serial.println("Gemini: off (no audio or no memory)"); return; }
+  // stack in PSRAM, like the voice tasks (keeps the fast RAM for Wi-Fi / HTTPS)
+  if (xTaskCreatePinnedToCoreWithCaps(gemTask, "gemini", 16 * 1024, nullptr, 1, nullptr, 1,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
+    Serial.println("Gemini: could not start its task");
+  Serial.printf("Gemini: %s, model %s, listening for \"Hi ESP\" %s\n", gemKey.length() ? "key set" : "no API key ('gemini key <key>')",
+                gemModel.c_str(), listenOn ? "on" : "off");
 }
 
 // tlsCalloc(): Memory for HTTPS (mbedTLS): PSRAM first, internal RAM only if that fails.
@@ -5963,6 +7033,53 @@ void handleCommand(String in) {
     Out.printf("Voice %s, %s. Heard: Hi ESP %lu, questions %lu, timeouts %lu\n", voiceOn ? "ON" : "OFF",
                !srRunning ? "not running" : srPaused ? "paused" : "listening",
                (unsigned long)voiceWakes, (unsigned long)voiceCmds, (unsigned long)voiceTimeouts);
+  } else if (lower == "listen on" || lower == "listen off") {
+    listenOn = (lower == "listen on");
+    prefs.putBool("listen", listenOn);
+    if (listenOn && !voiceOn) { voiceOn = true; prefs.putBool("voice", true); voiceStart(); voiceResume(); }
+    Out.printf("Listening for \"Hi ESP\" %s (push-to-talk always works)\n", listenOn ? "ON" : "OFF");
+    if (screen == SCREEN_VOICE) renderVoicePage();
+    updateClock(true);
+  } else if (lower.startsWith("gemini key ")) {
+    gemKey = in.substring(11); gemKey.trim();
+    prefs.putString("gemKey", gemKey);
+    gemByeReq = true;                    // (a new session with the new key)
+    Out.printf("Gemini key saved (%u characters)\n", (unsigned)gemKey.length());
+  } else if (lower == "gemini key clear") {
+    gemKey = ""; prefs.remove("gemKey"); gemByeReq = true;
+    Out.println("Gemini key removed: \"Hi ESP\" uses the built-in commands");
+  } else if (lower.startsWith("gemini model ")) {
+    gemModel = in.substring(13); gemModel.trim();
+    prefs.putString("gemModel", gemModel); gemByeReq = true;
+    Out.println("Gemini model: " + gemModel);
+  } else if (lower.startsWith("gemini lang ")) {
+    gemLang = in.substring(12); gemLang.trim();
+    prefs.putString("gemLang", gemLang); gemByeReq = true;
+    Out.println("Gemini answers in " + gemLang);
+  } else if (lower == "gemini raw on" || lower == "gemini raw off") {
+    gemRaw = (lower == "gemini raw on");
+    Out.printf("Gemini raw messages %s\n", gemRaw ? "ON" : "OFF");
+  } else if (lower == "gemini bye") {
+    gemByeReq = true;
+    Out.println("Gemini: closing the session");
+  } else if (lower == "gemini") {
+    uint16_t c;
+    Out.printf("Gemini: %s, model %s, answers in %s, key %s\n", gemStatus(c).c_str(), gemModel.c_str(), gemLang.c_str(),
+               gemKey.length() ? "set" : "not set");
+    Out.printf("  listening for \"Hi ESP\" %s, follow-up %d s, vad %d, session %s, task %s\n", listenOn ? "ON" : "OFF",
+               gemFollowS, gemVad, gemWsOpen ? "open" : "closed", gemTaskUp ? "running" : "not running");
+  } else if (lower.startsWith("follow")) {
+    String v = in.substring(6); v.trim();
+    if (v.length()) { gemFollowS = constrain(v.toInt(), 0, 10); prefs.putInt("gemFollow", gemFollowS); }
+    Out.printf("Gemini follow-up window %d s\n", gemFollowS);
+    if (screen == SCREEN_VOICE) renderVoicePage();
+  } else if (lower.startsWith("vad")) {
+    String v = in.substring(3); v.trim();
+    if (v.length()) { gemVad = constrain(v.toInt(), 50, 20000); prefs.putInt("gemVad", gemVad); }
+    Out.printf("Gemini speech level (vad) %d\n", gemVad);
+  } else if (lower.startsWith("ask ")) {
+    if (!gemReady()) Out.println("Gemini isn't ready: 'gemini' for why");
+    else { gemAskText = in.substring(4); gemAskText.trim(); gemAskReq = true; }
   } else if (lower == "version") {
     Out.printf("ClockNest %s\n", CLOCKNEST_VERSION);
   } else if (lower == "status") {
@@ -5982,6 +7099,8 @@ void handleCommand(String in) {
     else Out.println(String("Battery: none") + (usbIn ? " (on USB)" : ""));
     Out.printf("Charge: %d mA to %.2f V\n", chargeReadMa(), chargeReadMv() / 1000.0);
     Out.println(String("Nest: ") + (nestConfigured() ? "set up (nest status for details)" : "not set up"));
+    { uint16_t c; Out.printf("Gemini: %s, \"Hi ESP\" %s, follow-up %d s ('gemini' for details)\n", gemStatus(c).c_str(),
+                             listenOn ? "on" : "off", gemFollowS); }
   } else if (lower.startsWith("chargev")) {
     String a = lower.substring(7); a.trim();
     if (a.length()) {
@@ -6040,6 +7159,7 @@ void handleCommand(String in) {
     updateClock(true);
   } else {
     Out.println("ssid | pass | wifi | bt | sync | status | power | charge | chargev | bl <10-100> | alarm HH:MM|on|off|test | snd | chime | voice | mic | city | loc | wx | sd | orient | nest ...");
+    Out.println("Gemini: gemini [key <key>|key clear|model <m>|lang <language>|raw on|off|bye] | listen on|off | follow <0-10 s> | vad <level> | ask <question>");
   }
 }
 
@@ -6162,6 +7282,7 @@ void setup() {
   }
 
   audioInit();
+  gemSetup();                            // Gemini: settings, buffers, its task
   // voice starts from loop() 10 s after power-up (after Wi-Fi), so 'voice off' can
   // still be typed if it ever causes trouble
   cardFs.setMount(SD_BASE);
@@ -6229,6 +7350,7 @@ void loop() {
   musicService();                        // keep the alarm (or chime) music fed
   micService();                          // mic test: meter lines, save + play back
   voiceService();                        // "Hi ESP": beep + print the question heard
+  gemService();                          // Gemini: its functions, the amp, its card
   speakService();                        // spoken answers: amp off when done
   chimeService();                        // hourly chime, Sound page TEST / volume preview
   // volume changed on the Clock page: three beeps 0.4 s after the last tap
@@ -6258,7 +7380,7 @@ void loop() {
     String c = bleInbox;
     bleHasCmd = false;
     c.trim();
-    if (c.length()) { Serial.println("BLE> " + (c.startsWith("pass ") || c.startsWith("nest secret") || c.startsWith("nest token") ? c.substring(0, 5) + "..." : c)); handleCommand(c); }
+    if (c.length()) { Serial.println("BLE> " + (c.startsWith("pass ") || c.startsWith("nest secret") || c.startsWith("nest token") || c.startsWith("gemini key") ? c.substring(0, 5) + "..." : c)); handleCommand(c); }
   }
   // ---- 7. background jobs: Wi-Fi (re)connected, scan results, motion sensor, battery
   static bool wasConnected = false;      // Wi-Fi just came up: fetch weather + Nest now
@@ -6353,6 +7475,35 @@ void loop() {
     if (!tnow) swallowTouch = false;
     tnow = down = false;
   }
+  // push-to-talk: hold the clock (upright: between the top edge and the pill; sideways:
+  //   anywhere) or the Gemini card for 0.5 s, or hold BOOT - talk, let go. A short tap
+  //   on the Gemini card closes it (and stops the answer).
+  static int pttState = 0;               // 0 idle, 1 held (maybe a tap), 2 talking, 3 held but Gemini not ready
+  static unsigned long pttAt = 0;
+  static uint32_t pttPos = 0;
+  static bool pttBoot = false;
+  bool bootHeld = digitalRead(0) == LOW;
+  if (pttState == 0 && !alarmRinging) {
+    bool onClock = screen == SCREEN_FACE && !voiceCardOn() && (isSideways() || (ty >= 45 && ty < PILL_Y - 8));
+    bool onCard = voiceCard == VCARD_GEM;
+    if ((down && (onClock || onCard)) || (bootHeld && gemTaskUp)) {
+      pttState = 1; pttAt = millis(); pttPos = gemMicHead; pttBoot = !(down && (onClock || onCard));
+    }
+  }
+  if (pttState > 0) {
+    bool held = pttBoot ? bootHeld : tnow;
+    if (!held) {
+      if (pttState == 1 && !pttBoot && voiceCard == VCARD_GEM) gemCloseCard();   // a short tap on the card
+      if (pttState == 2) gemPtt = false;  // let go: the question is complete
+      pttState = 0;
+    } else if (pttState == 1 && millis() - pttAt >= 500) {
+      if (gemPttReady()) { gemPttPos = pttPos; gemPtt = true; pttState = 2; }
+      else { pttState = 3; Out.println("Push-to-talk: Gemini isn't ready (API key, Wi-Fi, voice on?)"); }
+    }
+    if (!pttBoot) { tnow = down = false; }   // (the hold presses nothing else)
+    lastTouchMs = millis();
+  }
+  if (voiceCard == VCARD_GEM && down) { tnow = down = false; }   // (the card handles its own taps above)
   if (voiceCardOn() && down) {           // a tap closes a voice card (and presses nothing)
     voiceCardEnd();
     swallowTouch = tnow;
@@ -6492,6 +7643,15 @@ void loop() {
       if (screen == SCREEN_SOUND) renderSoundPage();
     }
     if (screen == SCREEN_SOUND && millis() - lastTouchMs > SETTINGS_IDLE_MS) slideSettingsClosed();
+  } else if (screen == SCREEN_VOICE) {
+    if (down) {
+      pressedBtn = hitTest(VOICEBTNS, NVOICEB, tx, ty);
+      if (pressedBtn != B_NONE) pressVoice(pressedBtn);
+    } else if (!tnow && pressedBtn != B_NONE) {
+      pressedBtn = B_NONE;
+      if (screen == SCREEN_VOICE) renderVoicePage();
+    }
+    if (screen == SCREEN_VOICE && millis() - lastTouchMs > SETTINGS_IDLE_MS) slideSettingsClosed();
   } else if (screen == SCREEN_MENU) {
     if (down) {
       pressedBtn = hitTest(MBTNS, NMB, tx, ty);
@@ -6545,7 +7705,7 @@ void loop() {
     static unsigned long lastRedraw = 0;
     static unsigned long lastStatus = 0;  // status pages: refresh each second
     if ((screen == SCREEN_WIFI || screen == SCREEN_BT || screen == SCREEN_MENU || screen == SCREEN_DISP || screen == SCREEN_USB ||
-         screen == SCREEN_SOUND) &&
+         screen == SCREEN_SOUND || screen == SCREEN_VOICE) &&
         millis() - lastStatus > (screen == SCREEN_USB ? 300UL : 1000UL)) {
       lastStatus = millis();
       redraw = true;
