@@ -101,6 +101,10 @@ static void audio_detect_task(void *arg) {
         xQueueSend(g->result_que, &r, 0);
       }
     }
+    if (g->mode == CN_SR_MODE_COMMAND && !g->multinet) {   // (no command recognizer loaded)
+      cn_sr_set_mode(CN_SR_MODE_OFF);
+      continue;
+    }
     if (g->mode == CN_SR_MODE_COMMAND) {
       esp_mn_state_t st = g->multinet->detect(g->model_data, res->data);
       if (st == ESP_MN_STATE_DETECTING) continue;
@@ -155,18 +159,20 @@ esp_err_t cn_sr_start(cn_sr_fill_cb fill_cb, void *fill_arg, cn_sr_mode_t mode,
   afe_config_free(cfg);
   if (!g->afe_data) return ESP_ERR_NO_MEM;
 
-  char *mn_name = esp_srmodel_filter(models, ESP_MN_PREFIX, ESP_MN_ENGLISH);
-  g->multinet = esp_mn_handle_from_name(mn_name);
-  g->model_data = g->multinet->create(mn_name, 5760);       // 5.76 s to ask the question
-  if (!g->model_data) return ESP_ERR_NO_MEM;
-  esp_mn_commands_alloc((esp_mn_iface_t *)g->multinet, g->model_data);
-  for (size_t i = 0; i < n_cmds; i++) {
-    char *ph = flite_g2p(cmds[i].str, 1);
-    if (!ph) { log_e("no phonemes for '%s'", cmds[i].str); continue; }
-    esp_mn_commands_phoneme_add(cmds[i].command_id, cmds[i].str, ph);
-    free(ph);
+  if (n_cmds) {                                             // (ClockNest 1.8.2: none - wake word only, no MultiNet)
+    char *mn_name = esp_srmodel_filter(models, ESP_MN_PREFIX, ESP_MN_ENGLISH);
+    g->multinet = esp_mn_handle_from_name(mn_name);
+    g->model_data = g->multinet->create(mn_name, 5760);     // 5.76 s to ask the question
+    if (!g->model_data) return ESP_ERR_NO_MEM;
+    esp_mn_commands_alloc((esp_mn_iface_t *)g->multinet, g->model_data);
+    for (size_t i = 0; i < n_cmds; i++) {
+      char *ph = flite_g2p(cmds[i].str, 1);
+      if (!ph) { log_e("no phonemes for '%s'", cmds[i].str); continue; }
+      esp_mn_commands_phoneme_add(cmds[i].command_id, cmds[i].str, ph);
+      free(ph);
+    }
+    esp_mn_commands_update();
   }
-  esp_mn_commands_update();
 
   // task stacks in PSRAM (allowed by this core's FreeRTOS settings)
   const UBaseType_t STACK_CAPS = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;

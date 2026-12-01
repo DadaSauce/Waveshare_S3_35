@@ -4,6 +4,12 @@
    Version: see CLOCKNEST_VERSION below (bump it with every change you upload)
   =============================================================================
   CHANGELOG (newest first; earlier versions are described in the sections below)
+    1.8.2  Memory: 'mem' shows the free internal RAM now, its lowest point since start-up
+           with what was running then (Gemini, "Hi ESP", Bluetooth, the network task's
+           job, alarm MP3, USB drive, asleep), failed allocations and the task stacks'
+           unused bytes ('mem reset' starts over). The offline voice commands are gone:
+           "Hi ESP" only wakes Gemini, so the command recognizer (MultiNet) isn't loaded;
+           without Gemini (no Wi-Fi / key) "Hi ESP" just prints that it isn't ready.
     1.8.1  Sleep: "Never" is for battery only - on USB / charger it still sleeps after
            10 min (the Display page's power line says so). 'debug on|off' (saved, default
            off): routine logs (alarm, sleep / wake, chime, Bluetooth, voice / Gemini events
@@ -134,6 +140,8 @@
     status                            version, time, Wi-Fi, sync, RTC, battery, Nest
     version                           firmware version
     debug [on|off]                    routine logs in the Serial Monitor (saved; default off)
+    mem | mem reset                   internal RAM: now, the lowest point and what was running,
+                                      failed allocations, task stacks
     mic | mic rec | mic play          mic test: 5 s level meter / record 4 s to
                                       /mic_test.wav + play back / play again
     voice [on|off]                    "Hi ESP" wake word + questions (status / on / off)
@@ -212,7 +220,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.8.1"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.8.2"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -396,6 +404,10 @@ bool dbg = false;
 #define DBG(...)  do { if (dbg) Serial.printf(__VA_ARGS__); } while (0)
 #define DBGLN(x)  do { if (dbg) Serial.println(x); } while (0)
 #define DBGP(x)   do { if (dbg) Serial.print(x); } while (0)
+// memory watch ('mem'): the lowest free internal RAM since start-up and what was going on then,
+//   plus any allocation that failed (see MEMORY WATCH, before the COMMANDS section)
+TaskHandle_t hBeep = nullptr, hMic = nullptr, hNest = nullptr, hGem = nullptr;
+volatile const char* netNow = "idle";    // what the network task is doing (for 'mem')
 String wifiSsid, wifiPass;
 bool wifiOn = true;                      // Wi-Fi switched on (Settings > Wi-Fi)
 bool btOn = false;                       // Bluetooth switched on (Settings > Bluetooth)
@@ -926,7 +938,7 @@ void audioInit() {
   }
   audioOk = true;
   micSetGain(micGain);
-  xTaskCreatePinnedToCore(beepTask, "beep", 4096, nullptr, 2, nullptr, 0);
+  xTaskCreatePinnedToCore(beepTask, "beep", 4096, nullptr, 2, &hBeep, 0);
 }
 
 // startAlarm(): Starts the ringing state for limitMs milliseconds: amp on, alarmRinging true.
@@ -1370,13 +1382,15 @@ void nestTask(void*) {
     // keep clear of NTP's name lookup: first sync (or 20 s), and any sync asked for
     if (!ntpOnce && millis() - wifiUpAt < 20000) continue;
     if (ntpQuietUntil && (long)(millis() - ntpQuietUntil) < 0) continue;
-    weatherService();
+    netNow = "weather"; weatherService(); netNow = "idle";
     if (!nestConfigured()) continue;
     if (accessToken.length() == 0 || (long)(tokenExpiresAt - millis()) < 60000) {
-      if (!refreshAccessToken()) { vTaskDelay(pdMS_TO_TICKS(30000)); continue; }
+      netNow = "Nest sign-in"; bool tok = refreshAccessToken(); netNow = "idle";
+      if (!tok) { vTaskDelay(pdMS_TO_TICKS(30000)); continue; }
     }
     if (cmdType) {
       int t = cmdType;
+      netNow = "Nest command";
       char curMode[12];
       xSemaphoreTake(nestLock, portMAX_DELAY);
       strlcpy(curMode, nest.mode, sizeof(curMode));
@@ -1401,7 +1415,7 @@ void nestTask(void*) {
         snprintf(p, sizeof(p), "{\"mode\":\"%s\"}", cmdMode);
         ok = sendNestCommand("sdm.devices.commands.ThermostatEco.SetMode", p);
       }
-      cmdType = 0;
+      cmdType = 0; netNow = "idle";
       if (ok) DBGLN("Nest: command sent");
       vTaskDelay(pdMS_TO_TICKS(1500));   // give the thermostat a moment, then re-read
       nestPollSoon = true;
@@ -1409,7 +1423,7 @@ void nestTask(void*) {
     if (nestPollSoon || millis() - lastPoll >= 60000UL) {
       nestPollSoon = false;
       lastPoll = millis();
-      fetchThermostat();
+      netNow = "Nest read"; fetchThermostat(); netNow = "idle";
     }
   }
 }
@@ -5063,7 +5077,7 @@ void micPlay() {
 void micStart(int mode) {
   if (!audioOk) { Out.println("Mic: audio not running"); return; }
   static bool taskUp = false;
-  if (!taskUp) { xTaskCreatePinnedToCore(micTask, "mic", 4096, nullptr, 2, nullptr, 0); taskUp = true; }
+  if (!taskUp) { xTaskCreatePinnedToCore(micTask, "mic", 4096, nullptr, 2, &hMic, 0); taskUp = true; }
   if (mode == 2 && !micRec) micRec = (int16_t*)ps_malloc(SAMPLE_RATE * MIC_REC_S * 4);
   if (mode == 2 && !micRec) { Out.println("Mic: no memory for the recording"); return; }
   micUntil = millis() + (mode == 1 ? 5000 : MIC_REC_S * 1000 + 300);
@@ -5386,8 +5400,7 @@ void srEvent(void*, cn_sr_event_t ev, int cmd, int phrase) {
   switch (ev) {
     case CN_SR_EVENT_WAKEWORD:
       if (!listenOn) break;                              // listening off (Settings > Voice)
-      if (gemReady()) voiceEvent = 10;                   // Gemini takes the question
-      else { voiceEvent = 0; cn_sr_set_mode(CN_SR_MODE_COMMAND); }   // offline: listen for a command
+      voiceEvent = gemReady() ? 10 : 3;                  // Gemini takes the question (no offline commands since 1.8.2)
       break;
     case CN_SR_EVENT_WAKEWORD_CHANNEL: break;             // (one mic: not sent)
     case CN_SR_EVENT_COMMAND: voiceCmd = cmd; voicePhrase = phrase; voiceEvent = 1; cn_sr_set_mode(CN_SR_MODE_WAKEWORD); break;
@@ -5406,16 +5419,14 @@ void voiceStart() {
   // Wi-Fi power saving off while voice runs: with it on, the radio's wake-up
   // (PHY PLL timer) crashed the Wi-Fi task once voice was running
   WiFi.setSleep(false);
-  voiceBuildCommands();
-  esp_err_t e = cn_sr_start(srFill, nullptr, CN_SR_MODE_WAKEWORD,
-                         voiceCmdList.data(), voiceCmdList.size(), srEvent, nullptr);
-  DBG("Voice: %u command phrases\n", (unsigned)voiceCmdList.size());
-  voiceCmdList.clear(); voiceCmdList.shrink_to_fit();   // (MultiNet keeps its own copy)
+  // only the wake word: no command list, so the offline command recognizer (MultiNet) isn't
+  //   loaded (1.8.2) - Gemini handles every question
+  esp_err_t e = cn_sr_start(srFill, nullptr, CN_SR_MODE_WAKEWORD, nullptr, 0, srEvent, nullptr);
   srRunning = (e == ESP_OK);
   srPaused = false;
   DBGLN(srRunning ? "Voice: listening for \"Hi ESP\""
                            : "Voice: could not start (Partition Scheme \"Custom\" + the voice model written?)");
-  Serial.printf("Voice: internal RAM free %u, biggest block %u, PSRAM free %u\n",
+  DBG("Voice: internal RAM free %u, biggest block %u, PSRAM free %u\n",
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }
@@ -5881,6 +5892,8 @@ void voiceService() {
         wakeBeep = true;
         wakeAmpUntil = millis() + 250;
       }
+    } else if (ev == 3) {                // "Hi ESP" but Gemini isn't ready (no Wi-Fi / key): nothing to answer with
+      Out.println("Voice: \"Hi ESP\" heard, but Gemini isn't ready ('gemini' for why)");
     } else if (ev == 10) {               // "Hi ESP" with Gemini: beep, the Gemini task listens
       if (gemSpeakerBusy() || gemPhase == 1 || gemPtt) DBGLN("Voice: \"Hi ESP\" ignored (Gemini busy)");
       else {
@@ -6816,7 +6829,7 @@ void renderVoicePage() {
   frame.setTextColor(C_DIM);
   frame.setTextDatum(middle_left);
   frame.drawString(fitText(gemKey.length() ? "key set - model " + gemModel : String("Serial / phone: gemini key <key>"), 276, false), 22, 288);
-  frame.drawString("offline: built-in commands only", 22, 318);
+  frame.drawString("offline: \"Hi ESP\" can't answer", 22, 318);
   frame.setTextDatum(middle_center);
   frame.drawString("voice volume stays on the Sound page", 160, 412);
   if (alarmRinging) drawRinging();
@@ -6860,7 +6873,7 @@ void gemSetup() {
   gemB64 = (unsigned char*)heap_caps_malloc(GEM_B64_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!gemMic || !gemSpk || !gemChunk || !gemB64 || !audioOk) { Serial.println("Gemini: off (no audio or no memory)"); return; }
   // stack in PSRAM, like the voice tasks (keeps the fast RAM for Wi-Fi / HTTPS)
-  if (xTaskCreatePinnedToCoreWithCaps(gemTask, "gemini", 16 * 1024, nullptr, 1, nullptr, 1,
+  if (xTaskCreatePinnedToCoreWithCaps(gemTask, "gemini", 16 * 1024, nullptr, 1, &hGem, 1,
                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
     Serial.println("Gemini: could not start its task");
   DBG("Gemini: %s, model %s, listening for \"Hi ESP\" %s\n", gemKey.length() ? "key set" : "no API key ('gemini key <key>')",
@@ -6875,6 +6888,58 @@ void* tlsCalloc(size_t n, size_t sz) {
 
 // handleCommand(): Runs one text command from the Serial Monitor or a paired phone. Replies go
 //   through 'Out', which copies them to both. Secrets are stored but never echoed.
+// ============================================================================
+// MEMORY WATCH ('mem')
+// ----------------------------------------------------------------------------
+// A small task (stack in PSRAM) samples the free internal RAM every 10 ms and
+// keeps the lowest value with a note of what was running; a heap callback
+// counts allocations that failed. The fast internal RAM is the scarce one:
+// Wi-Fi, HTTPS, Bluetooth, "Hi ESP" and Gemini all want some.
+// ============================================================================
+volatile uint32_t memLow = 0xFFFFFFFF, memLowAt = 0, memFails = 0, memFailSize = 0, memFailCaps = 0, memFailAt = 0;
+char memLowWhat[160] = "", memFailFn[40] = "";
+bool memWatchUp = false;
+void memFailCb(size_t size, uint32_t caps, const char* fn) {   // (can run in any task: no printing here)
+  memFails++; memFailSize = size; memFailCaps = caps; memFailAt = millis();
+  strlcpy(memFailFn, fn ? fn : "?", sizeof(memFailFn));
+}
+void memNote(char* b, size_t n) {
+  snprintf(b, n, "Gemini %s, Hi ESP %s, Bluetooth %s%s, network: %s%s%s%s",
+           gemWsOpen ? (gemPlaying ? "speaking" : "connected") : "closed",
+           !srRunning ? "not started" : srPaused ? "paused" : "listening",
+           btOn ? "on" : "off", bleConnected ? " (phone connected)" : "",
+           (const char*)netNow, alarmMusic ? ", alarm MP3 playing" : "", usbDriveOn ? ", USB drive" : "",
+           sleeping ? ", asleep" : "");
+}
+void memWatchTask(void*) {
+  for (;;) {
+    uint32_t f = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    if (f < memLow) { memLow = f; memLowAt = millis(); memNote(memLowWhat, sizeof(memLowWhat)); }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+void memWatchStart() {
+  heap_caps_register_failed_alloc_callback(memFailCb);
+  memWatchUp = xTaskCreatePinnedToCoreWithCaps(memWatchTask, "memwatch", 3072, nullptr, 1, nullptr, 0,
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
+}
+String fmtUp(uint32_t ms) { char b[24]; uint32_t s = ms / 1000; snprintf(b, sizeof(b), "%lu:%02lu:%02lu", (unsigned long)(s / 3600), (unsigned long)(s / 60 % 60), (unsigned long)(s % 60)); return String(b); }
+void memReport() {
+  char now[160]; memNote(now, sizeof(now));
+  Out.printf("Internal RAM: %u free, biggest block %u (now: %s)\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), now);
+  if (memWatchUp) Out.printf("Lowest: %u at %s after start-up, while: %s\n", (unsigned)memLow, fmtUp(memLowAt).c_str(), memLowWhat);
+  Out.printf("Lowest ever (ESP-IDF): %u. PSRAM free %u\n", (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+  if (memFails) Out.printf("Failed allocations: %lu, the last %lu bytes (%s) in %s at %s\n", (unsigned long)memFails, (unsigned long)memFailSize,
+                           (memFailCaps & MALLOC_CAP_SPIRAM) ? "PSRAM" : (memFailCaps & MALLOC_CAP_DMA) ? "DMA" : "internal", memFailFn, fmtUp(memFailAt).c_str());
+  else Out.println("Failed allocations: none");
+  Out.printf("Task stacks, never used (bytes): loop %u, nest %u, beep %u, mic %u, gemini %u\n",
+             (unsigned)uxTaskGetStackHighWaterMark(nullptr), hNest ? (unsigned)uxTaskGetStackHighWaterMark(hNest) : 0,
+             hBeep ? (unsigned)uxTaskGetStackHighWaterMark(hBeep) : 0, hMic ? (unsigned)uxTaskGetStackHighWaterMark(hMic) : 0,
+             hGem ? (unsigned)uxTaskGetStackHighWaterMark(hGem) : 0);
+}
+
 void handleCommand(String in) {
   in.trim();
   String lower = in; lower.toLowerCase();
@@ -7097,6 +7162,10 @@ void handleCommand(String in) {
   } else if (lower == "debug" || lower == "debug on" || lower == "debug off") {
     if (lower != "debug") { dbg = lower == "debug on"; prefs.putBool("dbg", dbg); }
     Out.printf("Debug logs %s\n", dbg ? "ON" : "OFF (only errors, replies and start-up)");
+  } else if (lower == "mem") {
+    memReport();
+  } else if (lower == "mem reset") {
+    memLow = 0xFFFFFFFF; memFails = 0; Out.println("Memory watch: lowest point and failures cleared");
   } else if (lower == "version") {
     Out.printf("ClockNest %s\n", CLOCKNEST_VERSION);
   } else if (lower == "status") {
@@ -7234,6 +7303,7 @@ void setup() {
   // and the fast internal RAM is needed by the voice recognition
   mbedtls_platform_set_calloc_free(tlsCalloc, free);
 
+  memWatchStart();                       // ('mem': the lowest free internal RAM and what was running)
   nestLock = xSemaphoreCreateMutex();
   prefs.begin("clocknest", false);
   dbg = prefs.getBool("dbg", false);
@@ -7321,7 +7391,7 @@ void setup() {
   if (btOn) bleStart();
   // priority 0 = the idle task's: an HTTPS sign-in (its memory in PSRAM since 1.3.2) can
   // keep the CPU busy for seconds; at priority 1 it starved IDLE0 -> task watchdog reset
-  xTaskCreatePinnedToCore(nestTask, "nest", 12288, nullptr, 0, nullptr, 0);
+  xTaskCreatePinnedToCore(nestTask, "nest", 12288, nullptr, 0, &hNest, 0);
   struct tm tb;                          // no chime just for powering up at hh:00
   if (nowLocal(tb)) lastChimeKey = tb.tm_yday * 24L + tb.tm_hour;
   updateClock(true);
