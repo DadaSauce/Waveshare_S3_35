@@ -3,6 +3,12 @@
    Clock + Nest home hub - Waveshare ESP32-S3-Touch-LCD-3.5 (320 x 480)
    Version: see CLOCKNEST_VERSION below (bump it with every change you upload)
   =============================================================================
+  CHANGELOG (newest first; earlier versions are described in the sections below)
+    1.8.1  Sleep: "Never" is for battery only - on USB / charger it still sleeps after
+           10 min (the Display page's power line says so). 'debug on|off' (saved, default
+           off): routine logs (alarm, sleep / wake, chime, Bluetooth, voice / Gemini events
+           and transcripts, Nest / weather status) only print when it's on; errors,
+           command replies and the start-up version / reset / crash lines always do.
   THE FACE (upright)
     top half   the digital clock, 24-hour, in the Kindle Home Hub's style
                (clock_fonts.h): big amber HH:MM with cyan seconds, weekday
@@ -92,8 +98,8 @@
   the display controller sleeps and the processor drops to 80 MHz; the
   `power` command shows time asleep and what woke it.
 
-  USB / WIRELESS CHARGER: the screen fades out after 10 min idle (none if
-  the sleep time is "Never"; not in USB drive mode). Wi-Fi stays on, and a
+  USB / WIRELESS CHARGER: the screen fades out after 10 min idle (also when
+  the sleep time is "Never", which is for battery only; not in USB drive mode). Wi-Fi stays on, and a
   Nest change lights the screen for 10 s with a notice: heating / cooling
   on or off, mode (Heat / Cool / Auto / Off / Eco) or set temperature.
   A touch, the alarm or unplugging brings back the normal screen.
@@ -127,6 +133,7 @@
     sync                              NTP time sync now
     status                            version, time, Wi-Fi, sync, RTC, battery, Nest
     version                           firmware version
+    debug [on|off]                    routine logs in the Serial Monitor (saved; default off)
     mic | mic rec | mic play          mic test: 5 s level meter / record 4 s to
                                       /mic_test.wav + play back / play again
     voice [on|off]                    "Hi ESP" wake word + questions (status / on / off)
@@ -205,7 +212,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.8.0"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.8.1"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -382,6 +389,13 @@ const int   NEST_Y = 252;               // Nest panel starts here
 // or protected by nestLock.
 // ============================================================================
 Preferences prefs;
+// debug on|off (saved): routine logs - alarm, sleep / wake, chime, Bluetooth, voice and Gemini
+//   events, Nest / weather status - only print when it's on (default off). Errors, command
+//   replies and the start-up version / reset / crash lines always print.
+bool dbg = false;
+#define DBG(...)  do { if (dbg) Serial.printf(__VA_ARGS__); } while (0)
+#define DBGLN(x)  do { if (dbg) Serial.println(x); } while (0)
+#define DBGP(x)   do { if (dbg) Serial.print(x); } while (0)
 String wifiSsid, wifiPass;
 bool wifiOn = true;                      // Wi-Fi switched on (Settings > Wi-Fi)
 bool btOn = false;                       // Bluetooth switched on (Settings > Bluetooth)
@@ -409,8 +423,8 @@ float motRefX = 0, motRefY = 0, motRefZ = 0;   // which way gravity pointed when
 unsigned long statAsleepMs = 0, statSleepStart = 0;
 uint32_t statWakeTouch = 0, statWakeMotion = 0, statWakeAlarm = 0, statWakeUsb = 0;
 bool sleeping = false, sleptWifi = false, sleptBt = false;
-// sleep on USB / wireless charger: always after 10 min idle (unless sleep is set to
-//   "Never"); Wi-Fi stays on so the Nest is still read, and a Nest change lights
+// sleep on USB / wireless charger: always after 10 min idle ("Never" is for battery
+//   only); Wi-Fi stays on so the Nest is still read, and a Nest change lights
 //   the screen for 10 s with a notice (heating/cooling on/off, mode, set temperature)
 const unsigned long USB_SLEEP_MS = 10UL * 60UL * 1000UL;
 const unsigned long NOTICE_MS = 10000;
@@ -925,7 +939,7 @@ void startAlarm(unsigned long limitMs) {
   alarmStartMs = millis();
   ampOn(true);                           // amp switched from here (I2C stays on one task)
   alarmRinging = true;
-  Serial.println(audioOk ? "Alarm!" : "Alarm! (no audio - codec/I2S not running)");
+  DBGLN(audioOk ? "Alarm!" : "Alarm! (no audio - codec/I2S not running)");
 }
 
 void stopAlarmMusic();
@@ -938,7 +952,7 @@ void stopAlarm() {
   alarmRinging = false;
   delay(30);                             // let the last buffer finish
   ampOn(false);
-  Serial.println("Alarm stopped");
+  DBGLN("Alarm stopped");
 }
 
 // bcd2dec(): RTC registers hold binary-coded decimal; these two convert to/from normal numbers.
@@ -1036,7 +1050,7 @@ void nestSetError(const char* e) {
   nest.error[sizeof(nest.error) - 1] = 0;
   xSemaphoreGive(nestLock);
   nestVersion++;
-  Serial.printf("Nest: %s\n", e);
+  DBG("Nest: %s\n", e);
 }
 
 // HTTPS request with Google's root certificates. Returns HTTP code.
@@ -1183,7 +1197,7 @@ void wxSetError(const char* e) {
   strlcpy(wx.error, e, sizeof(wx.error));
   xSemaphoreGive(nestLock);
   nestVersion++;
-  Serial.printf("Weather: %s\n", e);
+  DBG("Weather: %s\n", e);
 }
 
 // urlEncode(): Percent-encodes a string for use in a URL query (spaces, commas, etc.).
@@ -1336,7 +1350,7 @@ void weatherService() {                  // called from the network task
       // Three failures in a row (~6 min): drop the link and join again.
       if (++fails >= 3) {
         fails = 0;
-        Serial.println("Weather keeps failing: rejoining Wi-Fi");
+        DBGLN("Weather keeps failing: rejoining Wi-Fi");
         WiFi.reconnect();
       }
     }
@@ -1388,7 +1402,7 @@ void nestTask(void*) {
         ok = sendNestCommand("sdm.devices.commands.ThermostatEco.SetMode", p);
       }
       cmdType = 0;
-      if (ok) Serial.println("Nest: command sent");
+      if (ok) DBGLN("Nest: command sent");
       vTaskDelay(pdMS_TO_TICKS(1500));   // give the thermostat a moment, then re-read
       nestPollSoon = true;
     }
@@ -1431,7 +1445,7 @@ void wifiStart() {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
-  Serial.println("Wi-Fi: connecting to '" + wifiSsid + "'");
+  DBGLN("Wi-Fi: connecting to '" + wifiSsid + "'");
 }
 
 // ============================================================================
@@ -2437,18 +2451,18 @@ class BtServerCB : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* s, NimBLEConnInfo& info) override {
     bleConnected = true;
     bleSecure = false;
-    Serial.println("BLE: phone connected, requesting pairing...");
+    DBGLN("BLE: phone connected, requesting pairing...");
     NimBLEDevice::startSecurity(info.getConnHandle());
   }
   void onDisconnect(NimBLEServer* s, NimBLEConnInfo& info, int reason) override {
     bleConnected = false;
     bleSecure = false;
-    Serial.println("BLE: disconnected");
+    DBGLN("BLE: disconnected");
     if (btOn) NimBLEDevice::startAdvertising();
   }
   void onAuthenticationComplete(NimBLEConnInfo& info) override {
     bleSecure = info.isEncrypted() && info.isAuthenticated();
-    Serial.println(bleSecure ? "BLE: paired & encrypted" : "BLE: pairing FAILED (wrong PIN?)");
+    if (bleSecure) DBGLN("BLE: paired & encrypted"); else Serial.println("BLE: pairing FAILED (wrong PIN?)");
   }
 };
 
@@ -2495,7 +2509,7 @@ void bleStart() {
     bleInited = true;
   }
   bool ok = NimBLEDevice::getAdvertising()->start();
-  Serial.println(ok ? "BLE: on, advertising as ClockNest" : "BLE: advertising FAILED");
+  if (ok) DBGLN("BLE: on, advertising as ClockNest"); else Serial.println("BLE: advertising FAILED");
 }
 
 // bleDisconnectAll(): Drops every connected phone.
@@ -2509,7 +2523,7 @@ void bleStop() {
   if (!bleInited) return;
   NimBLEDevice::getAdvertising()->stop();
   bleDisconnectAll();
-  Serial.println("BLE: off");
+  DBGLN("BLE: off");
 }
 
 // setBt(): Bluetooth switch from the settings page / commands; saved in flash.
@@ -2991,7 +3005,7 @@ esp_err_t sdMount(bool formatIfBad) {
   } else {
     sdCard = nullptr;
     sdState = (err == ESP_FAIL) ? 3 : 2;  // ESP_FAIL = card answered, no FAT on it
-    Serial.printf("SD: mount failed (%s)\n", esp_err_to_name(err));
+    DBG("SD: mount failed (%s)\n", esp_err_to_name(err));
   }
   return err;
 }
@@ -3458,7 +3472,7 @@ void audio_process_i2s(int16_t* outBuff, uint16_t validSamples, bool* continueI2
 }
 
 // audio_info(): The audio library's status messages, printed to Serial ('audio: ...').
-void audio_info(const char* info) { Serial.print("audio: "); Serial.println(info); }
+void audio_info(const char* info) { DBGP("audio: "); DBGLN(info); }
 
 // isAudioName(): true for file names the decoder can play (mp3 m4a aac flac wav ogg opus).
 bool isAudioName(const String& n) {
@@ -3495,7 +3509,7 @@ bool startAlarmMusic() {
     if (musicMountedSd) { sdUnmount(); musicMountedSd = false; }
     return false;
   }
-  Serial.println("Alarm sound: " + alarmFile);
+  DBGLN("Alarm sound: " + alarmFile);
   return true;
 }
 
@@ -3671,7 +3685,7 @@ bool usbDriveStart() {
   msc.mediaPresent(true);
   usbDriveOn = true;
   usbMsg = "";
-  Serial.printf("USB drive: %lu sectors (%s)\n", (unsigned long)sectors, fmtBytes((uint64_t)sectors * 512).c_str());
+  DBG("USB drive: %lu sectors (%s)\n", (unsigned long)sectors, fmtBytes((uint64_t)sectors * 512).c_str());
   return true;
 #else
   usbMsg = "needs USB-OTG mode";
@@ -3688,7 +3702,7 @@ void usbDriveStop() {
   delay(300);                            // let any last transfer finish
   rawCardEnd();
   usbDriveOn = false;
-  Serial.println("USB drive: off");
+  DBGLN("USB drive: off");
 #endif
 }
 
@@ -4077,8 +4091,8 @@ void renderDispPage() {
   frame.setTextDatum(middle_center);
   frame.setTextColor(C_DIM);
   if (batPresent) snprintf(b, sizeof(b), "%d%%", batPct);
-  String pw = !batPresent ? String("No battery - on USB, never sleeps")
-            : usbIn ? "Battery " + String(b) + (batCharging ? ", charging" : "") + " - on USB, no sleep"
+  String pw = !batPresent ? String("No battery - on USB, sleeps after 10 min")
+            : usbIn ? "Battery " + String(b) + (batCharging ? ", charging" : "") + " - on USB, sleep 10 min"
             : "Battery " + String(b) + ", " + String(batMv / 1000.0, 2) + " V - on battery";
   frame.drawString(pw, 160, 464);
   if (alarmRinging) drawRinging();
@@ -4183,7 +4197,7 @@ void chimeService() {
       lastChimeKey = key;
       bool alarmNow = alarmOn && alarmH == t.tm_hour && alarmM == 0;   // the alarm wins
       if (!quietHour(t.tm_hour) && !alarmNow && !alarmRinging) {
-        Serial.printf("Chime %02d:00\n", t.tm_hour);
+        DBG("Chime %02d:00\n", t.tm_hour);
         startChime();
       }
     }
@@ -4388,7 +4402,7 @@ void goSleep() {
   // still work at 80; the loop just has less to do)
   voicePause();                          // never listen while asleep
   lcd.sleep();
-  Serial.println("Sleep");
+  DBGLN("Sleep");
   Serial.flush();
   setCpuFrequencyMhz(80);
   statSleepStart = millis();
@@ -4412,7 +4426,7 @@ void wakeUp() {
   sleptWifi = sleptBt = false;
   if (voiceOn) voiceResume();
   lastTouchMs = millis();
-  Serial.println("Wake");
+  DBGLN("Wake");
 }
 
 // ============================================================================
@@ -4511,7 +4525,7 @@ bool nestChangeCheck() {
     strlcpy(nn.l3, inside.c_str(), sizeof(nn.l3));
   } else return false;
   notice = nn;
-  Serial.printf("Nest change: %s | %s | %s\n", nn.title, nn.l2, nn.l3);
+  DBG("Nest change: %s | %s | %s\n", nn.title, nn.l2, nn.l3);
   return true;
 }
 
@@ -4915,7 +4929,7 @@ void applyOrientation(int o) {
   if (!frame.createSprite(W, H)) Serial.println("frame re-create FAILED");
   pressedBtn = B_NONE;
   shownHour = -1;
-  Serial.printf("Orientation: %s\n", o == 0 ? "upright" : o == 3 ? "upside down" : o == 1 ? "sideways - weather" : "sideways - clock");
+  DBG("Orientation: %s\n", o == 0 ? "upright" : o == 3 ? "upside down" : o == 1 ? "sideways - weather" : "sideways - clock");
   updateClock(true);
 }
 
@@ -5385,7 +5399,7 @@ void srEvent(void*, cn_sr_event_t ev, int cmd, int phrase) {
 // voiceStart() / voicePause() / voiceResume(): start ESP-SR once; pause while asleep.
 void voiceStart() {
   if (srRunning || !voiceOn || !audioOk) return;
-  Serial.printf("Voice: starting (internal RAM free %u, biggest block %u, PSRAM free %u)\n",
+  DBG("Voice: starting (internal RAM free %u, biggest block %u, PSRAM free %u)\n",
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
   Serial.flush();
@@ -5395,11 +5409,11 @@ void voiceStart() {
   voiceBuildCommands();
   esp_err_t e = cn_sr_start(srFill, nullptr, CN_SR_MODE_WAKEWORD,
                          voiceCmdList.data(), voiceCmdList.size(), srEvent, nullptr);
-  Serial.printf("Voice: %u command phrases\n", (unsigned)voiceCmdList.size());
+  DBG("Voice: %u command phrases\n", (unsigned)voiceCmdList.size());
   voiceCmdList.clear(); voiceCmdList.shrink_to_fit();   // (MultiNet keeps its own copy)
   srRunning = (e == ESP_OK);
   srPaused = false;
-  Serial.println(srRunning ? "Voice: listening for \"Hi ESP\""
+  DBGLN(srRunning ? "Voice: listening for \"Hi ESP\""
                            : "Voice: could not start (Partition Scheme \"Custom\" + the voice model written?)");
   Serial.printf("Voice: internal RAM free %u, biggest block %u, PSRAM free %u\n",
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
@@ -5647,7 +5661,7 @@ void nestSeqService() {
   cmdType = st.type;
   nSeqPos++;
   nSeqT = millis();
-  Serial.printf("Voice: Nest step %d sent\n", nSeqPos);
+  DBG("Voice: Nest step %d sent\n", nSeqPos);
 }
 
 int wxDayIndex(bool tomorrow) { return tomorrow ? 1 : 0; }
@@ -5856,7 +5870,7 @@ void voiceService() {
     voiceEvent = -1;
     if (ev == 0) {
       voiceWakes++;
-      Serial.println("Voice: \"Hi ESP\" heard - listening for a question");
+      DBGLN("Voice: \"Hi ESP\" heard - listening for a question");
       loudChunks = 0;
       listenFrom = millis() + 500;       // (not the beep)
       listenArmed = true;
@@ -5868,10 +5882,10 @@ void voiceService() {
         wakeAmpUntil = millis() + 250;
       }
     } else if (ev == 10) {               // "Hi ESP" with Gemini: beep, the Gemini task listens
-      if (gemSpeakerBusy() || gemPhase == 1 || gemPtt) Serial.println("Voice: \"Hi ESP\" ignored (Gemini busy)");
+      if (gemSpeakerBusy() || gemPhase == 1 || gemPtt) DBGLN("Voice: \"Hi ESP\" ignored (Gemini busy)");
       else {
         voiceWakes++;
-        Serial.println("Voice: \"Hi ESP\" heard - Gemini is listening");
+        DBGLN("Voice: \"Hi ESP\" heard - Gemini is listening");
         gemWakeReq = true;
         if (!alarmRinging && !chimeActive && !micAmp && !previewAmpUntil) {
           setAlarmVolume(max(chimeVol, 30));
@@ -5892,10 +5906,10 @@ void voiceService() {
       voiceTimeouts++;
       listenArmed = false;
       if (loudChunks >= 5) {             // speech, but no command matched
-        Serial.printf("Voice: no command matched (%d loud chunks) - sorry\n", loudChunks);
+        DBG("Voice: no command matched (%d loud chunks) - sorry\n", loudChunks);
         voiceCardShow(voiceSorry(), 5000);
       } else {
-        Serial.println("Voice: no question heard (timeout)");
+        DBGLN("Voice: no question heard (timeout)");
         voiceCardEnd();
       }
     }
@@ -6027,10 +6041,10 @@ bool gemReadExact(uint8_t* b, size_t n, uint32_t toMs = 5000) {
   return true;
 }
 
-void gemEndSaid() { if (gemSaidOpen) { Serial.println(); gemSaidOpen = false; } }
+void gemEndSaid() { if (gemSaidOpen) { if (dbg) Serial.println(); gemSaidOpen = false; } }
 
 void gemClose(const char* why) {
-  if (gemWsOpen) Serial.printf("Gemini: session closed (%s)\n", why);
+  if (gemWsOpen) DBG("Gemini: session closed (%s)\n", why);
   gemTls.stop(); gemWsOpen = false; gemSetupDone = false; gemMsgLen = 0;
   if (gemState != GS_TALKING) gemState = GS_IDLE;
 }
@@ -6135,7 +6149,7 @@ bool gemConnect() {
     "\"realtimeInputConfig\":{\"automaticActivityDetection\":{\"disabled\":true}},"
     "\"inputAudioTranscription\":{},\"outputAudioTranscription\":{}," + GEM_TOOLS + "}}";
   if (!gemSendText(setup)) return false;
-  Serial.printf("Gemini: connected in %lu ms (%s)\n", millis() - t0, gemModel.c_str());
+  DBG("Gemini: connected in %lu ms (%s)\n", millis() - t0, gemModel.c_str());
   gemLastUse = millis();
   return true;
 }
@@ -6218,7 +6232,7 @@ void gemToolCall(const char* m) {
     String name = fc["name"] | "", args;
     serializeJson(fc["args"], args);
     String out = gemRunInLoop(name, args);
-    Serial.printf("  (%s %s -> %s)\n", name.c_str(), args == "null" ? "" : args.c_str(), out.c_str());
+    DBG("  (%s %s -> %s)\n", name.c_str(), args == "null" ? "" : args.c_str(), out.c_str());
     JsonObject r = rs.add<JsonObject>();
     if (!fc["id"].isNull()) r["id"] = fc["id"];
     r["name"] = name;
@@ -6232,7 +6246,7 @@ void gemToolCall(const char* m) {
 
 void gemHandle(char* m) {
   if (gemRaw) { gemEndSaid(); gemPrintRaw(m); }
-  if (strstr(m, "\"setupComplete\"")) { gemSetupDone = true; Serial.println("Gemini: ready"); }
+  if (strstr(m, "\"setupComplete\"")) { gemSetupDone = true; DBGLN("Gemini: ready"); }
   if (strstr(m, "\"toolCall\"")) { gemEndSaid(); gemToolCall(m); return; }
   char* p = m;
   while ((p = strstr(p, "\"inlineData\""))) {             // answer audio, base64
@@ -6248,7 +6262,7 @@ void gemHandle(char* m) {
     if (!gemMicOpen && !gemDiscard && gemGrow((void**)&gemPcm, &gemPcmCap, L * 3 / 4 + 4)) {
       size_t olen = 0;
       if (mbedtls_base64_decode(gemPcm, gemPcmCap, &olen, (const unsigned char*)q, L) == 0 && olen >= 2) {
-        if (gemAskedAt) { gemEndSaid(); Serial.printf("  (first answer audio after %lu ms)\n", millis() - gemAskedAt); gemAskedAt = 0; }
+        if (gemAskedAt) { gemEndSaid(); DBG("  (first answer audio after %lu ms)\n", millis() - gemAskedAt); gemAskedAt = 0; }
         gemSpkPush((const int16_t*)gemPcm, olen / 2);
         gemReplyDone = false;
       }
@@ -6262,13 +6276,13 @@ void gemHandle(char* m) {
     String add = gemSaid.substring(had);
     if (!gemSaidOpen) {                                   // first words of the answer
       gemHeard.trim();
-      if (gemHeard.length()) { Serial.printf("you:    %s\n", gemHeard.c_str()); gemSetQ(gemHeard); }
-      Serial.print("gemini: ");
+      if (gemHeard.length()) { DBG("you:    %s\n", gemHeard.c_str()); gemSetQ(gemHeard); }
+      DBGP("gemini: ");
       gemSaidOpen = true;
       add.trim();
       gemSetA(add, false);
     } else gemSetA(add, true);
-    Serial.print(add);
+    DBGP(add);
     if (gemPhase == 2) gemSetPhase(3);
   }
   if (strstr(m, "\"interrupted\"")) gemSpkFlush();
@@ -6276,13 +6290,13 @@ void gemHandle(char* m) {
     gemReplyDone = true;
     gemEndSaid();
     gemHeard.trim();
-    if (gemHeard.length()) { Serial.printf("you:    %s\n", gemHeard.c_str()); gemSetQ(gemHeard); }
+    if (gemHeard.length()) { DBG("you:    %s\n", gemHeard.c_str()); gemSetQ(gemHeard); }
     gemHeard = ""; gemSaid = "";
     gemDiscard = false;
     if (gemState == GS_WAITING) gemState = GS_IDLE;
     if (gemPhase == 2) gemSetPhase(3);                    // (an answer without words)
   }
-  if (strstr(m, "\"goAway\"")) Serial.println("Gemini: the server will end this session soon");
+  if (strstr(m, "\"goAway\"")) DBGLN("Gemini: the server will end this session soon");
 }
 
 void gemPoll() {
@@ -6305,7 +6319,7 @@ void gemPoll() {
       if (op == 0x9) gemSend(c, n, 0xA);                  // ping -> pong
       else if (op == 0x8) {                               // close: code + reason
         int code = n >= 2 ? (c[0] << 8) | c[1] : 0;
-        Serial.printf("Gemini: closed by the server (%d) %s\n", code, n > 2 ? (const char*)c + 2 : "");
+        DBG("Gemini: closed by the server (%d) %s\n", code, n > 2 ? (const char*)c + 2 : "");
         gemClose("server");
       }
       continue;
@@ -6362,7 +6376,7 @@ void gemEndTurn(uint32_t t0, int peak) { // the question is complete
   gemMicOpen = false;
   gemAmpWarm = true;                     // amp awake before the answer: no clipped start
   gemAskedAt = millis();
-  Serial.printf("Gemini: thinking... (%.1f s of audio, peak %d)\n", (millis() - t0) / 1000.0, peak);
+  DBG("Gemini: thinking... (%.1f s of audio, peak %d)\n", (millis() - t0) / 1000.0, peak);
   gemState = GS_WAITING; gemLastUse = millis();
   gemFollowUp = true;
   gemWakeReq = false;                    // ("Hi ESP" said during the question: ignore)
@@ -6376,7 +6390,7 @@ void gemTalk() {
   gemSetQ(""); gemSetA("", false);
   gemListenUntil = 0;
   gemSetPhase(1);
-  Serial.println("Gemini: listening (push-to-talk)");
+  DBGLN("Gemini: listening (push-to-talk)");
   uint32_t pos = gemPttPos;
   if (!gemSession()) { while (gemPtt) vTaskDelay(pdMS_TO_TICKS(10)); gemFail(); return; }
   gemStartTurn();
@@ -6430,7 +6444,7 @@ void gemOnWake() {
   gemSetPhase(1);
   uint32_t pos = gemMicHead + 16000 * 3 / 10;   // after the beep
   if (!gemSession()) { gemFail(); return; }     // (connects while you talk: the ring keeps it)
-  if (!gemListen(pos, 6000, false)) { Serial.println("Gemini: no question heard"); gemSetPhase(0); }
+  if (!gemListen(pos, 6000, false)) { DBGLN("Gemini: no question heard"); gemSetPhase(0); }
 }
 
 // gemAsk(): a typed question ('ask ...'), answered out loud
@@ -6464,7 +6478,7 @@ void gemTask(void*) {
     else if (gemPtt) gemTalk();
     else if (gemFollowUp && gemFollowS > 0 && gemState == GS_IDLE && !gemSpeakerBusy() && millis() - gemLastSound > 600) {
       gemFollowUp = false;               // the answer has played: listen for a follow-up
-      Serial.println("Gemini: (listening for a follow-up)");
+      DBGLN("Gemini: (listening for a follow-up)");
       gemListen(gemMicHead, gemFollowS * 1000, true);
     }
     gemPoll();
@@ -6836,7 +6850,7 @@ void gemSetup() {
   if (gemKey.isEmpty()) {                // the key typed into WS35_GeminiLive, if any
     Preferences gl;
     if (gl.begin("gemlive", true)) { gemKey = gl.getString("key", ""); gl.end(); }
-    if (gemKey.length()) { prefs.putString("gemKey", gemKey); Serial.println("Gemini: using the key saved by WS35_GeminiLive"); }
+    if (gemKey.length()) { prefs.putString("gemKey", gemKey); DBGLN("Gemini: using the key saved by WS35_GeminiLive"); }
   }
   pinMode(0, INPUT_PULLUP);              // BOOT = push-to-talk
   gemTextLock = xSemaphoreCreateMutex();
@@ -6849,7 +6863,7 @@ void gemSetup() {
   if (xTaskCreatePinnedToCoreWithCaps(gemTask, "gemini", 16 * 1024, nullptr, 1, nullptr, 1,
                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
     Serial.println("Gemini: could not start its task");
-  Serial.printf("Gemini: %s, model %s, listening for \"Hi ESP\" %s\n", gemKey.length() ? "key set" : "no API key ('gemini key <key>')",
+  DBG("Gemini: %s, model %s, listening for \"Hi ESP\" %s\n", gemKey.length() ? "key set" : "no API key ('gemini key <key>')",
                 gemModel.c_str(), listenOn ? "on" : "off");
 }
 
@@ -7080,6 +7094,9 @@ void handleCommand(String in) {
   } else if (lower.startsWith("ask ")) {
     if (!gemReady()) Out.println("Gemini isn't ready: 'gemini' for why");
     else { gemAskText = in.substring(4); gemAskText.trim(); gemAskReq = true; }
+  } else if (lower == "debug" || lower == "debug on" || lower == "debug off") {
+    if (lower != "debug") { dbg = lower == "debug on"; prefs.putBool("dbg", dbg); }
+    Out.printf("Debug logs %s\n", dbg ? "ON" : "OFF (only errors, replies and start-up)");
   } else if (lower == "version") {
     Out.printf("ClockNest %s\n", CLOCKNEST_VERSION);
   } else if (lower == "status") {
@@ -7219,6 +7236,8 @@ void setup() {
 
   nestLock = xSemaphoreCreateMutex();
   prefs.begin("clocknest", false);
+  dbg = prefs.getBool("dbg", false);
+  Serial.println(dbg ? "Debug logs on ('debug off' to hide them)" : "Type 'debug on' for routine logs.");
   wifiSsid    = prefs.getString("ssid", "");
   wifiPass    = prefs.getString("pass", "");
   if (prefs.isKey("blPct")) blPct = prefs.getInt("blPct", 80);
@@ -7278,7 +7297,7 @@ void setup() {
     struct timeval tv = { r, 0 };
     settimeofday(&tv, nullptr);
     rtcValidAtBoot = true;
-    Serial.println("Time from RTC: " + fmtTime(r));
+    DBGLN("Time from RTC: " + fmtTime(r));
   }
 
   audioInit();
@@ -7326,7 +7345,7 @@ void loop() {
     sntpDone = false;
     lastSyncOk = time(nullptr);
     if (rtcFound) rtcWrite(lastSyncOk);
-    Serial.println("NTP synced: " + fmtTime(lastSyncOk) + " - RTC updated");
+    DBGLN("NTP synced: " + fmtTime(lastSyncOk) + " - RTC updated");
     if (clockSyncAsked) {
       clockSyncAsked = false;
       if (screen == SCREEN_SETTINGS) {
@@ -7385,7 +7404,7 @@ void loop() {
   // ---- 7. background jobs: Wi-Fi (re)connected, scan results, motion sensor, battery
   static bool wasConnected = false;      // Wi-Fi just came up: fetch weather + Nest now
   bool isConnected = WiFi.status() == WL_CONNECTED;
-  if (isConnected && !wasConnected) { wxSoon = true; nestPollSoon = true; Serial.println("Wi-Fi up: refreshing weather and Nest"); }
+  if (isConnected && !wasConnected) { wxSoon = true; nestPollSoon = true; DBGLN("Wi-Fi up: refreshing weather and Nest"); }
   wasConnected = isConnected;
   bool wasScanning = wifiScanning;
   wifiScanPoll();
@@ -7465,7 +7484,7 @@ void loop() {
       if (alarmRinging) statWakeAlarm++;
       else if (onBattery != sleepOnBattery) statWakeUsb++;
       else if (down) statWakeTouch++;
-      else { statWakeMotion++; Serial.println("Wake: motion"); }
+      else { statWakeMotion++; DBGLN("Wake: motion"); }
       wakeUp();
       swallowTouch = tnow;
     }
@@ -7520,9 +7539,9 @@ void loop() {
     lcd.setBrightness(backlight);        // back to the normal level
   }
 
-  // sleep: the chosen idle time on battery, 10 min on USB / charger ("Never" = never)
+  // sleep: the chosen idle time on battery ("Never" = never), always 10 min on USB / charger
   unsigned long idleMs = onBattery ? (unsigned long)SLEEP_OPTS[sleepIdx] * 1000UL : USB_SLEEP_MS;
-  if (SLEEP_OPTS[sleepIdx] > 0 && !alarmRinging && !usbDriveOn &&
+  if ((!onBattery || SLEEP_OPTS[sleepIdx] > 0) && !alarmRinging && !usbDriveOn &&
       millis() - lastTouchMs > idleMs) { goSleep(); return; }
 
   // ---- 10. hand the touch to whatever is on screen. Pattern on every page:
