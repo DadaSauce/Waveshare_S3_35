@@ -4,6 +4,12 @@
    Version: see CLOCKNEST_VERSION below (bump it with every change you upload)
   =============================================================================
   CHANGELOG (newest first; earlier versions are described in the sections below)
+    1.9.0  "Hi ESP" removed: Gemini is push-to-talk only (hold the clock or BOOT). The
+           ESP-SR wake word (cn_sr.c / .h) is gone; a small mic-feed task (stack and
+           buffer in PSRAM) fills Gemini's mic ring instead. Voice page: PUSH-TO-TALK
+           + FOLLOW-UP, ASSISTANT status (no "listen for Hi ESP" button); the Voice tile
+           and the status-bar mic show Gemini's state. 'voice' / 'listen' commands just
+           say it was removed. The voice model partition is no longer used.
     1.8.2  Memory: 'mem' shows the free internal RAM now, its lowest point since start-up
            with what was running then (Gemini, "Hi ESP", Bluetooth, the network task's
            job, alarm MP3, USB drive, asleep), failed allocations and the task stacks'
@@ -23,9 +29,9 @@
     top row    Wi-Fi and Bluetooth status icons (grey = off, lit = on and
                  connected, red cross = on but not connected / no paired
                  phone), Nest (flame = heating, snowflake = cooling, grey =
-                 idle / off), microphone (blue = listening for "Hi ESP",
-                 grey = listening off, red cross = no Gemini: no key or no
-                 Wi-Fi - push-to-talk needs Gemini), alarm bell (amber = on, flashing = ringing,
+                 idle / off), microphone (blue = Gemini ready for push-to-
+                 talk, grey + red cross = no Gemini: no key or no Wi-Fi),
+                 alarm bell (amber = on, flashing = ringing,
                  none = off), chime note (amber = hourly chime on, hollow
                  grey = quiet hours now, none = chime off)
                top right: battery - fill shows the charge (red < 10%,
@@ -38,29 +44,17 @@
                target with up / down (sent 1.5 s after the last tap), modes
                HEAT, COOL, AUTO, OFF, ECO, in the thermostat's own unit.
 
-  GEMINI (1.8.0): with a Gemini API key ('gemini key <key>', from Google AI
-  Studio; stored on the board) "Hi ESP" goes to Google's Gemini Live: ask
-  anything; the answer is spoken ('voice vol') and written on the card as it
-  is said. It can read the time, the weather, the Nest (and change its mode /
-  temperature), the alarm and the chime. After an answer it listens 5 s more
-  for a follow-up (Settings > Voice). PUSH-TO-TALK: hold the clock (or BOOT)
-  0.5 s, talk, let go - works even with "Hi ESP" listening off. A tap on the
-  card closes it and stops the answer. Settings > Voice: listening on/off,
-  follow-up seconds, Gemini's status.
-  Without a key or Wi-Fi, "Hi ESP" uses the built-in commands below.
-
-  VOICE (built-in, offline): say "Hi ESP" (beep) - a blue LISTENING card shows
-  for up to 6 s - then say one of:
-    what time is it / is the Nest on / what is the temperature /
-    what is the weather (today / tomorrow) / what day is it / what is the date /
-    alarm on|off / chime on|off / heat on|off / A C on|off / eco on / Nest off /
-    set heat to 50..90 / set A C to 50..90   (degrees F)
-  The answer card shows for 6 s (a tap closes it) and the answer is spoken
-  ('voice vol'); speech that matches nothing gets "Sorry, I don't have the
-  answer to your question".
-  ("It's fourteen twenty-three", "The Nest is on, heating to 68 degrees")
-  from clips in /voice on the SD card (Python/make_voice_clips on a Mac,
-  British voice Daniel by default). Never listens while asleep.
+  GEMINI (1.8.0; push-to-talk only since 1.9.0): with a Gemini API key
+  ('gemini key <key>', from Google AI Studio; stored on the board). PUSH-TO-
+  TALK: hold the clock (or BOOT) 0.5 s, talk, let go - Google's Gemini Live
+  answers: anything; the answer is spoken ('voice vol') and written on the card
+  as it is said. It can read the time, the weather, the Nest (and change its
+  mode / temperature), the alarm and the chime. After an answer it listens 5 s
+  more for a follow-up (Settings > Voice). A tap on the card closes it and
+  stops the answer. Settings > Voice: follow-up seconds, Gemini's status.
+  ("Hi ESP" and the offline voice commands were removed in 1.9.0.)
+  'say time' / 'say nest' speak from clips in /voice on the SD card
+  (Python/make_voice_clips on a Mac, British voice Daniel by default).
 
   TURN IT (motion sensor)
     upright / upside down   the face above (picture turned to read correctly)
@@ -83,7 +77,7 @@
     Wi-Fi      on/off, scan, pick a network, on-screen keyboard
     Bluetooth  on/off, pairing PIN; a paired phone (BLE terminal app) can
                send the same commands as the Serial Monitor
-    Voice      listen for "Hi ESP" on/off, follow-up window, Gemini status
+    Voice      push-to-talk, follow-up window, Gemini status
     SD Card    info, browse, format (FAT32), USB DRIVE (card appears on the
                computer as a disk)
     Sound      VOLUME: voice, chime (5% steps, - / + / TEST; each plays a
@@ -144,8 +138,6 @@
                                       failed allocations, task stacks
     mic | mic rec | mic play          mic test: 5 s level meter / record 4 s to
                                       /mic_test.wav + play back / play again
-    voice [on|off]                    "Hi ESP" wake word + questions (status / on / off)
-    voice start                       start listening now (after the crash guard held it off)
     voice vol [10-100]                spoken answers' volume (default 85; separate from the chime)
     say time | say nest               speak an answer now (clips: /voice on the SD card,
                                       made with Python/make_voice_clips on a Mac)
@@ -220,7 +212,7 @@
   =============================================================================
 */
 
-#define CLOCKNEST_VERSION "1.8.2"   // printed at start-up and by `status` / `version`
+#define CLOCKNEST_VERSION "1.9.0"   // printed at start-up and by `status` / `version`
 
 #define LGFX_USE_V1
 #include <Wire.h>              // (I2C: touch, RTC, motion sensor, power chip, audio codec)
@@ -242,8 +234,6 @@
 #include <vector>
 #include <NimBLEDevice.h>
 #include "Audio.h"                       // ESP32-audioI2S: MP3/AAC/FLAC/WAV decoder
-#include "cn_sr.h"                       // speech recognition ("Hi ESP" + commands): own copy of
-                                         // the core's ESP_SR glue that keeps its memory in PSRAM
 #include "mbedtls/platform.h"            // to put HTTPS (TLS) memory in PSRAM
 #include "mbedtls/base64.h"              // Gemini Live: audio goes as base64 text
 #include "freertos/idf_additions.h"      // a task stack in PSRAM (the Gemini task)
@@ -406,6 +396,7 @@ bool dbg = false;
 #define DBGP(x)   do { if (dbg) Serial.print(x); } while (0)
 // memory watch ('mem'): the lowest free internal RAM since start-up and what was going on then,
 //   plus any allocation that failed (see MEMORY WATCH, before the COMMANDS section)
+String gemStatus(uint16_t& col);         // (VOICE PAGE)
 TaskHandle_t hBeep = nullptr, hMic = nullptr, hNest = nullptr, hGem = nullptr;
 volatile const char* netNow = "idle";    // what the network task is doing (for 'mem')
 String wifiSsid, wifiPass;
@@ -483,7 +474,7 @@ long lastAlarmKey = -1;
 // hourly chime (Settings > Sound) - see the CHIME section
 bool chimeOn = true;                     // "chOn"
 int  micGain = 10;                       // "micGain": mic analogue gain 0-10 = 0-30 dB (3 dB steps)
-bool voiceOn = true;                     // "voice": listen for "Hi ESP" while awake
+const bool voiceOn = true;               // the mic feed for Gemini's push-to-talk ("Hi ESP" was removed in 1.9.0)
 int  voiceVol = 85;                      // "voiceVol": spoken answers' volume, % (own, not the chime's)
 int  micBoost = 5;                       // "micBoost": extra digital gain 0-7 = 0-42 dB (6 dB steps)
 int  chimeVol = 50;                      // "chVol", %, 5% steps (the alarm has its own)
@@ -491,7 +482,6 @@ bool quietOn = true;                     // "chQt"
 int  quietFrom = 22, quietTo = 7;        // "chQF" / "chQT": no chime from 22:00 until 07:00
 long lastChimeKey = -1;                  // day * 24 + hour of the last chime (never twice an hour)
 // Gemini Live assistant (Settings > Voice) - see the GEMINI section
-bool listenOn = true;                    // "listen": "Hi ESP" starts a question (push-to-talk always works)
 int  gemFollowS = 5;                     // "gemFollow": seconds to listen for a follow-up (0 = none)
 int  gemVad = 500;                       // "gemVad": mic level that counts as speech
 String gemKey, gemModel, gemLang;        // "gemKey" (never shown), "gemModel", "gemLang"
@@ -500,7 +490,7 @@ volatile uint32_t gemPttPos = 0;         // mic position where push-to-talk bega
 volatile int gemPhase = 0;               // card: 0 none, 1 listening, 2 thinking, 3 answering
 volatile bool gemAmpOn = false;          // the amp is on for Gemini's answer (others leave it on)
 volatile bool gemAmpWarm = false;        // a question just ended: amp on now
-bool srRunning = false, srPaused = false;   // the wake word engine (VOICE section)
+bool srRunning = false, srPaused = false;   // the mic feed task (VOICE section): running / paused while asleep
 
 // buttons: settings screen + Nest panel
 enum { B_NONE = 0, B_DONE, B_TH_UP, B_TH_DN, B_TM_UP, B_TM_DN, B_SET,
@@ -515,7 +505,7 @@ enum { B_NONE = 0, B_DONE, B_TH_UP, B_TH_DN, B_TM_UP, B_TM_DN, B_SET,
        B_TILE_SOUND, B_TILE_RADIO, B_C_ON, B_C_VDN, B_C_VUP, B_C_TEST,
        B_Q_ON, B_QF_UP, B_QF_DN, B_QT_UP, B_QT_DN,
        B_V_VDN, B_V_VUP, B_V_TEST,
-       B_TILE_VOICE, B_G_LISTEN, B_G_FDN, B_G_FUP };
+       B_TILE_VOICE, B_G_FDN, B_G_FUP };
 // settings grid: 2 columns x 4 rows of tiles; add new pages here
 const int TILE_W = 140, TILE_H = 90;
 const int TILE_X[2] = { 15, 165 };
@@ -1736,9 +1726,9 @@ void drawRadioIcons() {
   drawBtGlyph(wx + st, y, ICON_SC_BT, btOn ? C_COOL : C_RADIO_OFF);
   if (btOn && !bleSecure) drawCross(wx + st, y + 1, 10);
   drawNestIcon(wx + 2 * st, y);
-  if (voiceOn) {                         // Gemini mic: blue = "Hi ESP" on, grey = off, cross = no Gemini
+  if (voiceOn) {                         // Gemini mic: blue = Gemini ready, grey + cross = not
     int mx = wx + (nestConfigured() ? 3 : 2) * st;
-    drawMicGlyph(mx, y, 0.3f, listenOn && srRunning && !srPaused ? C_DATE : C_RADIO_OFF);
+    drawMicGlyph(mx, y, 0.3f, gemReady() ? C_DATE : C_RADIO_OFF);
     if (!gemReady()) drawCross(mx, y + 1, 10);
   }
 }
@@ -3839,7 +3829,7 @@ void drawTile(int col, int row, int id, const char* title, const char* sub) {
   int x = TILE_X[col], y = TILE_Y[row];
   bool pressed = (pressedBtn == id);
   bool soon = (id == B_TILE_RADIO);
-  if (id == B_TILE_VOICE) drawMicGlyph(x + TILE_W / 2, y + 31, 0.42f, pressed ? TFT_BLACK : (listenOn ? C_DATE : C_DIM));
+  if (id == B_TILE_VOICE) drawMicGlyph(x + TILE_W / 2, y + 31, 0.42f, pressed ? TFT_BLACK : (gemReady() ? C_DATE : C_DIM));
   frame.fillRoundRect(x, y, TILE_W, TILE_H, 14, pressed ? C_HOUR : C_PANEL);
   uint16_t fg = pressed ? TFT_BLACK : soon ? 0x4208 : TFT_WHITE;
   int ix = x + TILE_W / 2, iy = y + 31;  // icon centre
@@ -3882,7 +3872,7 @@ void renderMenu() {
   drawTile(0, 2, B_TILE_BT, "Bluetooth", btOn ? (bleSecure ? "phone paired" : "on") : "off");
   drawTile(1, 2, B_TILE_SD, "SD Card", "files - format");
   drawTile(0, 3, B_TILE_SOUND, "Sound", chimeOn ? "chime - quiet" : "chime off");
-  drawTile(1, 3, B_TILE_VOICE, "Voice", listenOn ? "Hi ESP on" : "Hi ESP off");
+  { uint16_t gc; String gs = gemStatus(gc); drawTile(1, 3, B_TILE_VOICE, "Voice", gs.c_str()); }   // Gemini ready / no API key / no Wi-Fi
   frame.fillRoundRect(W / 2 - 22, H - 9, 44, 4, 2, 0x4208);  // handle: swipe up to close
   if (alarmRinging) drawRinging();
   if (!holdPush) frame.pushSprite(0, 0);
@@ -5289,45 +5279,13 @@ void speakService() {
 }
 
 // ============================================================================
-// VOICE: "HI ESP" WAKE WORD + TWO QUESTIONS (steps 3-4 of the voice assistant)
+// VOICE: THE MIC FEED FOR GEMINI'S PUSH-TO-TALK
 // ----------------------------------------------------------------------------
-// Espressif's speech recognition (ESP-SR, models in the "model" partition -
-// Partition Scheme "Custom" + partitions.csv; model written once with esptool): WakeNet listens for "Hi ESP"; after it,
-// MultiNet listens ~6 s for one of the commands below. It wants 16 kHz, so
-// srFill() reads our 48 kHz I2S input and keeps every third sample (averaging
-// the three). Never listens while asleep. For now the result only goes to
-// Serial (+ one beep on "Hi ESP"); the answer card comes next.
-//   voice on|off     listen or not (saved; default on)
-//   voice            status + counts
-// Needs ESP32 core 3.3.x (commands are plain text; one mic channel, "M").
+// micFeedTask() reads the 48 kHz I2S input, keeps every third left sample
+// (averaging the three) and fills gemMic, the 16 kHz ring Gemini listens to.
+// Paused while asleep. ("Hi ESP" - the ESP-SR wake word - and its offline
+// commands were removed in 1.9.0: they needed most of the internal RAM.)
 // ============================================================================
-enum { VC_TIME, VC_NEST, VC_ALARM_ON, VC_ALARM_OFF, VC_CHIME_ON, VC_CHIME_OFF, VC_HEAT_ON, VC_HEAT_OFF,
-       VC_AC_ON, VC_AC_OFF, VC_ECO_ON, VC_NEST_OFF, VC_TEMP, VC_WX_TODAY, VC_WX_TOMORROW, VC_DAY, VC_DATE,
-       VC_SET_HEAT = 100, VC_SET_AC = 200 };   // + the degrees F said (50-90)
-const int VC_TEMP_LO = 50, VC_TEMP_HI = 90;
-struct VoicePhrase { int id; const char* text; };
-static const VoicePhrase VOICE_FIXED[] = {
-  { VC_TIME, "what time is it" }, { VC_TIME, "what is the time" }, { VC_TIME, "tell me the time" },
-  { VC_NEST, "is the nest on" }, { VC_NEST, "is nest on" }, { VC_NEST, "is the heating on" },
-  { VC_NEST, "is the thermostat on" },
-  { VC_ALARM_ON, "alarm on" }, { VC_ALARM_ON, "turn the alarm on" }, { VC_ALARM_ON, "turn on the alarm" },
-  { VC_ALARM_OFF, "alarm off" }, { VC_ALARM_OFF, "turn the alarm off" }, { VC_ALARM_OFF, "turn off the alarm" },
-  { VC_CHIME_ON, "chime on" }, { VC_CHIME_ON, "turn the chime on" }, { VC_CHIME_ON, "turn on the chime" },
-  { VC_CHIME_OFF, "chime off" }, { VC_CHIME_OFF, "turn the chime off" }, { VC_CHIME_OFF, "turn off the chime" },
-  { VC_HEAT_ON, "heat on" }, { VC_HEAT_ON, "heater on" }, { VC_HEAT_ON, "turn the heat on" }, { VC_HEAT_ON, "turn on the heat" },
-  { VC_HEAT_OFF, "heat off" }, { VC_HEAT_OFF, "heater off" }, { VC_HEAT_OFF, "turn the heat off" }, { VC_HEAT_OFF, "turn off the heat" },
-  { VC_AC_ON, "a c on" }, { VC_AC_ON, "turn the a c on" }, { VC_AC_ON, "turn on the a c" }, { VC_AC_ON, "air conditioning on" },
-  { VC_AC_OFF, "a c off" }, { VC_AC_OFF, "turn the a c off" }, { VC_AC_OFF, "turn off the a c" }, { VC_AC_OFF, "air conditioning off" },
-  { VC_ECO_ON, "eco on" }, { VC_ECO_ON, "eco mode on" }, { VC_ECO_ON, "turn on eco mode" },
-  { VC_NEST_OFF, "nest off" }, { VC_NEST_OFF, "turn the nest off" }, { VC_NEST_OFF, "turn off the nest" },
-  { VC_TEMP, "what is the temperature" }, { VC_TEMP, "how warm is it" },
-  { VC_WX_TODAY, "what is the weather" }, { VC_WX_TODAY, "what is the weather today" }, { VC_WX_TODAY, "how is the weather" },
-  { VC_WX_TOMORROW, "what is the weather tomorrow" }, { VC_WX_TOMORROW, "how is the weather tomorrow" },
-  { VC_DAY, "what day is it" }, { VC_DAY, "what day is today" },
-  { VC_DATE, "what is the date" }, { VC_DATE, "what is the date today" },
-};
-std::vector<cn_sr_cmd_t> voiceCmdList;   // the fixed phrases + "set heat / a c to 50..90"
-
 // spokenNum(): 0-99 in words for a command phrase ("sixty eight").
 String spokenNum(int n) {
   static const char* O[20] = { "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
@@ -5337,101 +5295,42 @@ String spokenNum(int n) {
   return String(T[n / 10]) + (n % 10 ? String(" ") + O[n % 10] : String(""));
 }
 
-// voiceBuildCommands(): The full phrase list for MultiNet (~210 of its 400).
-void voiceBuildCommands() {
-  voiceCmdList.clear();
-  auto add = [](int id, const String& t) { cn_sr_cmd_t c; c.command_id = id; strlcpy(c.str, t.c_str(), sizeof(c.str)); voiceCmdList.push_back(c); };
-  for (auto& p : VOICE_FIXED) add(p.id, p.text);
-  for (int t = VC_TEMP_LO; t <= VC_TEMP_HI; t++) {
-    String n = spokenNum(t);
-    add(VC_SET_HEAT + t, "set heat to " + n);  add(VC_SET_HEAT + t, "set the heat to " + n);
-    add(VC_SET_AC + t, "set a c to " + n);     add(VC_SET_AC + t, "set the a c to " + n);
-  }
-}
 RTC_NOINIT_ATTR uint32_t crashMagic, crashRun;   // crashes in a row (kept through a reset)
-volatile int voiceEvent = -1;            // set by the SR task: 0 wake, 1 command, 2 timeout
-volatile int voiceCmd = -1, voicePhrase = -1;
-// "Sorry": someone spoke after "Hi ESP" but no command matched. srFill counts loud
-// 32 ms chunks while listening (from 0.5 s after the beep); a timeout with enough of them = speech.
-volatile bool listenArmed = false;
-volatile unsigned long listenFrom = 0;
-volatile int loudChunks = 0;
-uint32_t voiceWakes = 0, voiceCmds = 0, voiceTimeouts = 0;
 unsigned long wakeAmpUntil = 0;
 
-// srFill(): ESP-SR asks for 'len' bytes of 16 kHz mono; we read 3x as many 48 kHz
-//   stereo frames and average each three left samples (the mic is on both slots).
-esp_err_t srFill(void*, void* out, size_t len, size_t* bytesRead, uint32_t) {
-  static int16_t* in = nullptr;
-  static size_t inCap = 0;
-  int frames = len / 2;                                  // 16 kHz mono samples wanted
-  size_t need = (size_t)frames * 3 * 4;
-  if (need > inCap) { free(in); in = (int16_t*)heap_caps_malloc(need, MALLOC_CAP_INTERNAL); inCap = in ? need : 0; }
-  int16_t* o = (int16_t*)out;
-  if (!in || micMode) {                                  // mic test owns the input: feed silence
-    memset(out, 0, len);
-    vTaskDelay(pdMS_TO_TICKS(frames / 16 + 1));
-    *bytesRead = len;
-    return ESP_OK;
-  }
-  i2s.readBytes((char*)in, need);
-  int64_t sq = 0;
-  for (int k = 0; k < frames; k++) {
-    const int16_t* f = in + k * 6;                       // three 48 kHz stereo frames
-    o[k] = (int16_t)(((int)f[0] + f[2] + f[4]) / 3);
-    sq += (int32_t)o[k] * o[k];
-  }
-  if (gemMic) {                                          // Gemini's copy, DC removed
-    static int32_t dc8 = 0;
+// micFeedTask(): 32 ms at a time: 512 frames of 16 kHz mono from 1536 stereo 48 kHz frames
+//   (buffer in PSRAM). The mic test owns the input while it runs.
+void micFeedTask(void*) {
+  const int frames = 512;
+  int16_t* in = (int16_t*)heap_caps_malloc(frames * 3 * 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  static int32_t dc8 = 0;
+  for (;;) {
+    if (!in || micMode || srPaused || !gemMic) { vTaskDelay(pdMS_TO_TICKS(32)); continue; }
+    i2s.readBytes((char*)in, frames * 3 * 4);
     uint32_t h = gemMicHead;
     for (int k = 0; k < frames; k++) {
-      dc8 += (((int32_t)o[k] << 8) - dc8) >> 10;
-      gemMic[h++ & (GEM_MIC_RING - 1)] = (int16_t)constrain((int32_t)o[k] - (dc8 >> 8), -32768, 32767);
+      const int16_t* f = in + k * 6;                   // three 48 kHz stereo frames
+      int o = ((int)f[0] + f[2] + f[4]) / 3;
+      dc8 += ((o << 8) - dc8) >> 10;                   // DC removed
+      gemMic[h++ & (GEM_MIC_RING - 1)] = (int16_t)constrain(o - (dc8 >> 8), -32768, 32767);
     }
     gemMicHead = h;
   }
-  if (listenArmed && (long)(millis() - listenFrom) > 0 && frames && sqrtf((float)(sq / frames)) > 350) loudChunks++;
-  *bytesRead = len;
-  return ESP_OK;
 }
 
-// srEvent(): ESP-SR's handler task. Only notes what happened; loop() acts on it.
-void srEvent(void*, cn_sr_event_t ev, int cmd, int phrase) {
-  switch (ev) {
-    case CN_SR_EVENT_WAKEWORD:
-      if (!listenOn) break;                              // listening off (Settings > Voice)
-      voiceEvent = gemReady() ? 10 : 3;                  // Gemini takes the question (no offline commands since 1.8.2)
-      break;
-    case CN_SR_EVENT_WAKEWORD_CHANNEL: break;             // (one mic: not sent)
-    case CN_SR_EVENT_COMMAND: voiceCmd = cmd; voicePhrase = phrase; voiceEvent = 1; cn_sr_set_mode(CN_SR_MODE_WAKEWORD); break;
-    case CN_SR_EVENT_TIMEOUT: voiceEvent = 2; cn_sr_set_mode(CN_SR_MODE_WAKEWORD); break;
-    default: break;
-  }
-}
-
-// voiceStart() / voicePause() / voiceResume(): start ESP-SR once; pause while asleep.
+// voiceStart() / voicePause() / voiceResume(): start the mic feed once; pause it while asleep.
 void voiceStart() {
-  if (srRunning || !voiceOn || !audioOk) return;
-  DBG("Voice: starting (internal RAM free %u, biggest block %u, PSRAM free %u)\n",
-                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
-                (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-  Serial.flush();
-  // Wi-Fi power saving off while voice runs: with it on, the radio's wake-up
-  // (PHY PLL timer) crashed the Wi-Fi task once voice was running
+  if (srRunning || !audioOk) return;
+  // Wi-Fi power saving off while the mic runs: with it on, the radio's wake-up
+  // (PHY PLL timer) crashed the Wi-Fi task once the mic was streaming
   WiFi.setSleep(false);
-  // only the wake word: no command list, so the offline command recognizer (MultiNet) isn't
-  //   loaded (1.8.2) - Gemini handles every question
-  esp_err_t e = cn_sr_start(srFill, nullptr, CN_SR_MODE_WAKEWORD, nullptr, 0, srEvent, nullptr);
-  srRunning = (e == ESP_OK);
+  srRunning = xTaskCreatePinnedToCoreWithCaps(micFeedTask, "micfeed", 3072, nullptr, 5, nullptr, 0,
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
   srPaused = false;
-  DBGLN(srRunning ? "Voice: listening for \"Hi ESP\""
-                           : "Voice: could not start (Partition Scheme \"Custom\" + the voice model written?)");
-  DBG("Voice: internal RAM free %u, biggest block %u, PSRAM free %u\n",
-                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
-                (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+  if (!srRunning) Serial.println("Voice: could not start the mic feed (push-to-talk won't work)");
 }
-void voicePause()  { if (srRunning && !srPaused) { cn_sr_pause(); srPaused = true; } }
-void voiceResume() { if (srRunning && srPaused) { cn_sr_resume(); srPaused = false; } }
+void voicePause()  { srPaused = true; }
+void voiceResume() { srPaused = false; }
 
 // ---- voice cards: LISTENING after "Hi ESP", then the answer (approved mockup) ----
 // Same layout as the Nest notice (ring + icon, title, two lines, a bar counting
@@ -5677,256 +5576,13 @@ void nestSeqService() {
 
 int wxDayIndex(bool tomorrow) { return tomorrow ? 1 : 0; }
 
-// voiceAction(): Does what the command asks, fills vRing / the card kind and
-//   speaks the answer. Returns the card kind to show.
-int voiceAction(int id) {
-  vRing = VoiceRing();
-  std::vector<String> v;
-  NestState st;
-  xSemaphoreTake(nestLock, portMAX_DELAY);
-  st = nest;
-  xSemaphoreGive(nestLock);
-  bool f = st.scaleF, eco = !strcmp(st.eco, "MANUAL_ECO");
-  String inside = st.valid ? "Inside " + fmtTemp(st.ambientC, f) + "*" : String("");
-  struct tm t;
-  bool known = nowLocal(t);
-
-  if (id == VC_ALARM_ON || id == VC_ALARM_OFF) {
-    alarmOn = (id == VC_ALARM_ON);
-    saveAlarm();
-    strlcpy(vRing.title, alarmOn ? "ALARM ON" : "ALARM OFF", sizeof(vRing.title));
-    vRing.icon = 8;
-    vRing.col = alarmOn ? C_HOUR : 0xFFFF;
-    vRing.iconCol = alarmOn ? C_HOUR : C_DIM;
-    snprintf(vRing.l2, sizeof(vRing.l2), "%02d:%02d", alarmH, alarmM);
-    if (alarmOn) { v.push_back("alarm_on"); timeClips(v, alarmH, alarmM); }
-    else v.push_back("alarm_off");
-    speakClips("", v);
-    return VCARD_RING;
-  }
-  if (id == VC_CHIME_ON || id == VC_CHIME_OFF) {
-    chimeOn = (id == VC_CHIME_ON);
-    prefs.putBool("chOn", chimeOn);
-    strlcpy(vRing.title, chimeOn ? "CHIME ON" : "CHIME OFF", sizeof(vRing.title));
-    vRing.icon = 9;
-    vRing.col = chimeOn ? C_HOUR : 0xFFFF;
-    vRing.iconCol = chimeOn ? C_HOUR : C_DIM;
-    if (chimeOn) strlcpy(vRing.l2, quietOn ? "Except quiet hours" : "Every hour", sizeof(vRing.l2));
-    v.push_back(chimeOn ? "chime_on" : "chime_off");
-    speakClips("", v);
-    return VCARD_RING;
-  }
-  if (id == VC_TEMP) {
-    WxState w;
-    xSemaphoreTake(nestLock, portMAX_DELAY);
-    w = wx;
-    xSemaphoreGive(nestLock);
-    if (st.valid) { v.push_back("inside"); numClips(v, fmtTemp(st.ambientC, f)); v.push_back(w.valid ? "degrees_c" : "degrees"); }
-    if (w.valid) { v.push_back("outside"); numClips(v, String((int)lroundf(cToShown(w.curC, panelUnitsF())))); v.push_back("degrees"); }
-    if (v.empty()) v.push_back("no_weather");
-    speakClips("", v);
-    return VCARD_TEMP;
-  }
-  if (id == VC_WX_TODAY || id == VC_WX_TOMORROW) {
-    WxState w;
-    xSemaphoreTake(nestLock, portMAX_DELAY);
-    w = wx;
-    xSemaphoreGive(nestLock);
-    int d = wxDayIndex(id == VC_WX_TOMORROW);
-    bool wf = panelUnitsF();
-    strlcpy(vRing.title, id == VC_WX_TOMORROW ? "TOMORROW" : "TODAY", sizeof(vRing.title));
-    vRing.icon = 10;
-    if (!w.valid || w.n <= d) {
-      strlcpy(vRing.l2, "No forecast yet", sizeof(vRing.l2));
-      vRing.iconCol = vRing.col = C_DIM; vRing.icon = 11;
-      v.push_back("no_weather");
-    } else {
-      vRing.wxCode = w.code[d];
-      int g = wxGroup(w.code[d]);
-      vRing.iconCol = g == 0 ? C_SUN : g == 1 ? 0xFE60 : C_CLOUD;
-      strlcpy(vRing.l2, wxText(w.code[d]), sizeof(vRing.l2));
-      int hi = (int)lroundf(cToShown(w.hiC[d], wf)), lo = (int)lroundf(cToShown(w.loC[d], wf));
-      snprintf(vRing.l3, sizeof(vRing.l3), "High %d*  Low %d*", hi, lo);
-      v.push_back(id == VC_WX_TOMORROW ? "tomorrow" : "today");
-      String c = String("c_") + wxText(w.code[d]);
-      c.toLowerCase(); c.replace(", ", "_"); c.replace(" ", "_");
-      v.push_back(c);
-      v.push_back("high"); numClips(v, String(hi));
-      v.push_back("low");  numClips(v, String(lo)); v.push_back("degrees");
-    }
-    speakClips("", v);
-    return VCARD_RING;
-  }
-  if (id == VC_DAY || id == VC_DATE) {
-    static const char* DN[7] = { "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday" };
-    static const char* MN[12] = { "january", "february", "march", "april", "may", "june", "july", "august",
-                                  "september", "october", "november", "december" };
-    if (known) {
-      v.push_back("its");
-      if (id == VC_DAY) v.push_back(String("d_") + DN[t.tm_wday]);
-      else {
-        char b[8];
-        v.push_back(String("m_") + MN[t.tm_mon]);
-        snprintf(b, sizeof(b), "o%02d", t.tm_mday); v.push_back(b);
-        snprintf(b, sizeof(b), "y%d", t.tm_year + 1900); v.push_back(b);
-      }
-      speakClips("", v);
-    }
-    return VCARD_DAY;
-  }
-
-  // ---- the Nest ----
-  if (!nestConfigured() || !st.valid) {
-    strlcpy(vRing.title, "NEST ?", sizeof(vRing.title));
-    vRing.icon = 5; vRing.col = vRing.iconCol = C_DIM;
-    strlcpy(vRing.l2, !nestConfigured() ? "Nest not set up" : "No reading yet", sizeof(vRing.l2));
-    v.push_back(!nestConfigured() ? "nest_not_set" : "nest_unknown");
-    speakClips("", v);
-    return VCARD_RING;
-  }
-  nSeqLen = nSeqPos = 0;
-  nSeqT = millis();
-  strlcpy(vRing.l3, inside.c_str(), sizeof(vRing.l3));
-  bool heatMode = !strcmp(st.mode, "HEAT") || !strcmp(st.mode, "HEATCOOL");
-  bool coolMode = !strcmp(st.mode, "COOL") || !strcmp(st.mode, "HEATCOOL");
-  switch (id) {
-    case VC_HEAT_ON: case VC_AC_ON: {
-      bool heat = id == VC_HEAT_ON;
-      if (eco) nestSeqAdd(3, "OFF");
-      nestSeqAdd(2, heat ? "HEAT" : "COOL");
-      String sp = fmtTemp(heat ? st.heatC : st.coolC, f);
-      strlcpy(vRing.title, heat ? "HEAT ON" : "AC ON", sizeof(vRing.title));
-      vRing.icon = heat ? 1 : 2;
-      vRing.col = vRing.iconCol = heat ? C_HEAT : C_COOL;
-      snprintf(vRing.l2, sizeof(vRing.l2), "Set to %s*", sp.c_str());
-      v.push_back(heat ? "heat_on" : "ac_on"); numClips(v, sp); v.push_back("degrees");
-      break;
-    }
-    case VC_HEAT_OFF: case VC_AC_OFF: {
-      bool heat = id == VC_HEAT_OFF;
-      if (!eco && (heat ? heatMode : coolMode)) {
-        nestSeqAdd(2, "OFF");
-        strlcpy(vRing.title, heat ? "HEAT OFF" : "AC OFF", sizeof(vRing.title));
-        strlcpy(vRing.l2, "Nest is off", sizeof(vRing.l2));
-        v.push_back("nest_turned_off");
-      } else {
-        strlcpy(vRing.title, heat ? "HEAT IS OFF" : "AC IS OFF", sizeof(vRing.title));
-        strlcpy(vRing.l2, "Already off", sizeof(vRing.l2));
-        v.push_back(heat ? "heat_already_off" : "ac_already_off");
-      }
-      vRing.icon = 5; vRing.col = 0xFFFF; vRing.iconCol = C_DIM;
-      break;
-    }
-    case VC_NEST_OFF:
-      if (eco) nestSeqAdd(3, "OFF");
-      nestSeqAdd(2, "OFF");
-      strlcpy(vRing.title, "NEST OFF", sizeof(vRing.title));
-      strlcpy(vRing.l2, "Heating and cooling off", sizeof(vRing.l2));
-      vRing.icon = 5; vRing.col = 0xFFFF; vRing.iconCol = C_DIM;
-      v.push_back("nest_turned_off");
-      break;
-    case VC_ECO_ON:
-      nestSeqAdd(3, "MANUAL_ECO");
-      strlcpy(vRing.title, "ECO ON", sizeof(vRing.title));
-      strlcpy(vRing.l2, "Saving energy", sizeof(vRing.l2));
-      vRing.icon = 4; vRing.col = vRing.iconCol = C_OK;
-      v.push_back("eco_on");
-      break;
-    default:                             // set heat / a c to N (said in F)
-      if ((id >= VC_SET_HEAT + VC_TEMP_LO && id <= VC_SET_HEAT + VC_TEMP_HI) ||
-          (id >= VC_SET_AC + VC_TEMP_LO && id <= VC_SET_AC + VC_TEMP_HI)) {
-        bool heat = id < VC_SET_AC;
-        int deg = id - (heat ? VC_SET_HEAT : VC_SET_AC);
-        float c = (deg - 32) * 5.0f / 9.0f;
-        const char* want = heat ? "HEAT" : "COOL";
-        if (eco) nestSeqAdd(3, "OFF");
-        if (strcmp(st.mode, want)) nestSeqAdd(2, want);
-        nestSeqAdd(1, "", c, want);
-        String sp = fmtTemp(c, f);
-        snprintf(vRing.title, sizeof(vRing.title), "%s SET TO %s*", heat ? "HEAT" : "AC", sp.c_str());
-        snprintf(vRing.big, sizeof(vRing.big), "%s*", sp.c_str());
-        strlcpy(vRing.l2, heat ? "Heat mode" : "Cool mode", sizeof(vRing.l2));
-        vRing.icon = 6;
-        vRing.col = vRing.iconCol = heat ? C_HEAT : C_COOL;
-        v.push_back(heat ? "heat_set_to" : "ac_set_to"); numClips(v, sp); v.push_back("degrees");
-      }
-      break;
-  }
-  speakClips("", v);
-  return VCARD_RING;
-}
-
-// voiceSorry(): Spoke, but nothing matched.
-int voiceSorry() {
-  vRing = VoiceRing();
-  strlcpy(vRing.title, "SORRY", sizeof(vRing.title));
-  strlcpy(vRing.l2, "I don't have the answer", sizeof(vRing.l2));
-  strlcpy(vRing.l3, "to your question", sizeof(vRing.l3));
-  vRing.icon = 11; vRing.col = 0xFFFF; vRing.iconCol = C_DIM;
-  std::vector<String> v;
-  v.push_back("sorry");
-  speakClips("", v);
-  return VCARD_RING;
-}
-
 // voiceService(): Called every loop(): beep + LISTENING card on "Hi ESP", the answer
 //   card for the question heard, and the cards' timing.
 void voiceService() {
   static bool started = false;
-  if (!started && millis() > 10000 && !sleeping) { started = true; if (crashRun < 3) voiceStart(); }
+  if (!started && millis() > 10000 && !sleeping) { started = true; voiceStart(); }   // the mic feed for push-to-talk
   static bool stable = false;            // up 60 s: not a crash loop any more
   if (!stable && millis() > 60000) { stable = true; crashRun = 0; }
-  int ev = voiceEvent;
-  if (ev >= 0) {
-    voiceEvent = -1;
-    if (ev == 0) {
-      voiceWakes++;
-      DBGLN("Voice: \"Hi ESP\" heard - listening for a question");
-      loudChunks = 0;
-      listenFrom = millis() + 500;       // (not the beep)
-      listenArmed = true;
-      voiceCardShow(VCARD_LISTEN, VCARD_LISTEN_MS);
-      if (!alarmRinging && !chimeActive && !micAmp && !previewAmpUntil) {
-        setAlarmVolume(max(chimeVol, 30));
-        ampOn(true);
-        wakeBeep = true;
-        wakeAmpUntil = millis() + 250;
-      }
-    } else if (ev == 3) {                // "Hi ESP" but Gemini isn't ready (no Wi-Fi / key): nothing to answer with
-      Out.println("Voice: \"Hi ESP\" heard, but Gemini isn't ready ('gemini' for why)");
-    } else if (ev == 10) {               // "Hi ESP" with Gemini: beep, the Gemini task listens
-      if (gemSpeakerBusy() || gemPhase == 1 || gemPtt) DBGLN("Voice: \"Hi ESP\" ignored (Gemini busy)");
-      else {
-        voiceWakes++;
-        DBGLN("Voice: \"Hi ESP\" heard - Gemini is listening");
-        gemWakeReq = true;
-        if (!alarmRinging && !chimeActive && !micAmp && !previewAmpUntil) {
-          setAlarmVolume(max(chimeVol, 30));
-          ampOn(true);
-          wakeBeep = true;
-          wakeAmpUntil = millis() + 250;
-        }
-      }
-    } else if (ev == 1) {
-      voiceCmds++;
-      listenArmed = false;
-      // (only the command is reliable: MultiNet numbers the phrases in its own order)
-      Out.printf("Voice: heard command %d\n", voiceCmd);
-      if (voiceCmd == VC_TIME) { voiceCardShow(VCARD_TIME, VCARD_ANSWER_MS); speakTime(); }
-      else if (voiceCmd == VC_NEST) { voiceCardShow(VCARD_NEST, VCARD_ANSWER_MS); speakNest(); }
-      else { int k = voiceAction(voiceCmd); voiceCardShow(k, VCARD_ANSWER_MS); }
-    } else {
-      voiceTimeouts++;
-      listenArmed = false;
-      if (loudChunks >= 5) {             // speech, but no command matched
-        DBG("Voice: no command matched (%d loud chunks) - sorry\n", loudChunks);
-        voiceCardShow(voiceSorry(), 5000);
-      } else {
-        DBGLN("Voice: no question heard (timeout)");
-        voiceCardEnd();
-      }
-    }
-  }
   if (voiceCard) {                       // card timing + live redraw (time, Nest, bar)
     static unsigned long lastCard = 0;
     if (voiceCard == VCARD_GEM) { if (alarmRinging || sleeping) gemCloseCard(); else if (millis() - lastCard >= 100) { lastCard = millis(); renderVoiceCard(); } }
@@ -6771,10 +6427,9 @@ void renderGemCard() {
   frame.pushSprite(0, 0);
 }
 
-// ---- Settings > Voice (approved mockup): listening on/off, follow-up window, status ----
+// ---- Settings > Voice (approved mockup, 1.9.0): push-to-talk, follow-up window, status ----
 const Btn VOICEBTNS[] = {
   { B_BACK, 10, 8, 96, 44 },
-  { B_G_LISTEN, 222, 70, 76, 40 },
   { B_G_FDN, 140, 128, 48, 40 }, { B_G_FUP, 250, 128, 48, 40 },
 };
 const int NVOICEB = sizeof(VOICEBTNS) / sizeof(VOICEBTNS[0]);
@@ -6794,10 +6449,11 @@ void renderVoicePage() {
   frame.setFont(&fonts::DejaVu18);
   frame.setTextColor(C_LABEL);
   frame.setTextDatum(middle_left);
-  frame.drawString("LISTEN FOR \"HI ESP\"", 22, 90);
-  const Btn* b = findBtn(VOICEBTNS, NVOICEB, B_G_LISTEN);
-  drawPageBtn(b->x, b->y, b->w, b->h, B_G_LISTEN, listenOn ? "ON" : "OFF", listenOn ? C_OK : C_PANEL,
-              listenOn ? TFT_BLACK : TFT_WHITE, true);
+  frame.drawString("PUSH-TO-TALK", 22, 84);
+  frame.setFont(&fonts::DejaVu12);
+  frame.setTextColor(C_DIM);
+  frame.drawString("hold the clock or BOOT, talk, let go", 22, 106);
+  const Btn* b;
   frame.drawFastHLine(22, 118, 276, 0x31A6);
   frame.setFont(&fonts::DejaVu18);
   frame.setTextColor(C_LABEL);
@@ -6814,7 +6470,6 @@ void renderVoicePage() {
   frame.setFont(&fonts::DejaVu12);
   frame.setTextColor(C_DIM);
   frame.setTextDatum(middle_left);
-  frame.drawString("push-to-talk always works: hold the clock", 22, 190);
 
   frame.drawRoundRect(10, 222, 300, 118, 12, C_WINRIM);
   frame.setFont(&fonts::DejaVu18);
@@ -6829,7 +6484,6 @@ void renderVoicePage() {
   frame.setTextColor(C_DIM);
   frame.setTextDatum(middle_left);
   frame.drawString(fitText(gemKey.length() ? "key set - model " + gemModel : String("Serial / phone: gemini key <key>"), 276, false), 22, 288);
-  frame.drawString("offline: \"Hi ESP\" can't answer", 22, 318);
   frame.setTextDatum(middle_center);
   frame.drawString("voice volume stays on the Sound page", 160, 412);
   if (alarmRinging) drawRinging();
@@ -6841,11 +6495,6 @@ void openVoicePage() { screen = SCREEN_VOICE; lastTouchMs = millis(); renderVoic
 void pressVoice(int id) {
   switch (id) {
     case B_BACK: pressedBtn = B_NONE; openSettings(); return;
-    case B_G_LISTEN:
-      listenOn = !listenOn;
-      prefs.putBool("listen", listenOn);
-      if (listenOn && !voiceOn) { voiceOn = true; prefs.putBool("voice", true); voiceStart(); voiceResume(); }
-      break;
     case B_G_FDN: gemFollowS = max(0, gemFollowS - 1); prefs.putInt("gemFollow", gemFollowS); break;
     case B_G_FUP: gemFollowS = min(10, gemFollowS + 1); prefs.putInt("gemFollow", gemFollowS); break;
   }
@@ -6854,7 +6503,6 @@ void pressVoice(int id) {
 
 // gemSetup(): (setup) settings, buffers and the task
 void gemSetup() {
-  listenOn   = prefs.getBool("listen", true);
   gemFollowS = constrain(prefs.getInt("gemFollow", 5), 0, 10);
   gemVad     = constrain(prefs.getInt("gemVad", 500), 50, 20000);
   gemKey     = prefs.getString("gemKey", "");
@@ -6876,8 +6524,8 @@ void gemSetup() {
   if (xTaskCreatePinnedToCoreWithCaps(gemTask, "gemini", 16 * 1024, nullptr, 1, &hGem, 1,
                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
     Serial.println("Gemini: could not start its task");
-  DBG("Gemini: %s, model %s, listening for \"Hi ESP\" %s\n", gemKey.length() ? "key set" : "no API key ('gemini key <key>')",
-                gemModel.c_str(), listenOn ? "on" : "off");
+  DBG("Gemini: %s, model %s, \"Hi ESP\" %s\n", gemKey.length() ? "key set" : "no API key ('gemini key <key>')",
+                gemModel.c_str(), "removed (push-to-talk)");
 }
 
 // tlsCalloc(): Memory for HTTPS (mbedTLS): PSRAM first, internal RAM only if that fails.
@@ -6904,9 +6552,8 @@ void memFailCb(size_t size, uint32_t caps, const char* fn) {   // (can run in an
   strlcpy(memFailFn, fn ? fn : "?", sizeof(memFailFn));
 }
 void memNote(char* b, size_t n) {
-  snprintf(b, n, "Gemini %s, Hi ESP %s, Bluetooth %s%s, network: %s%s%s%s",
+  snprintf(b, n, "Gemini %s, Bluetooth %s%s, network: %s%s%s%s",
            gemWsOpen ? (gemPlaying ? "speaking" : "connected") : "closed",
-           !srRunning ? "not started" : srPaused ? "paused" : "listening",
            btOn ? "on" : "off", bleConnected ? " (phone connected)" : "",
            (const char*)netNow, alarmMusic ? ", alarm MP3 playing" : "", usbDriveOn ? ", USB drive" : "",
            sleeping ? ", asleep" : "");
@@ -7093,11 +6740,6 @@ void handleCommand(String in) {
     String v = in.substring(9); v.trim();
     if (v.length()) { micBoost = constrain(v.toInt(), 0, 7); prefs.putInt("micBoost", micBoost); micSetGain(micGain); }
     Out.printf("Mic gain %d (%d dB), boost %d (%d dB)\n", micGain, micGain * 3, micBoost, micBoost * 6);
-  } else if (lower == "voice on" || lower == "voice off") {
-    voiceOn = (lower == "voice on");
-    prefs.putBool("voice", voiceOn);
-    if (voiceOn) { voiceStart(); voiceResume(); } else voicePause();
-    Out.printf("Voice %s\n", voiceOn ? "ON" : "OFF");
   } else if (lower.startsWith("voice vol")) {
     String v = in.substring(9); v.trim();
     if (v.length()) { voiceVol = constrain(v.toInt(), 10, 100); prefs.putInt("voiceVol", voiceVol); speakTime(); }
@@ -7106,19 +6748,9 @@ void handleCommand(String in) {
     speakTime();
   } else if (lower == "say nest") {
     speakNest();
-  } else if (lower == "voice start") {
-    crashRun = 0; voiceStart();
-  } else if (lower == "voice") {
-    Out.printf("Voice %s, %s. Heard: Hi ESP %lu, questions %lu, timeouts %lu\n", voiceOn ? "ON" : "OFF",
-               !srRunning ? "not running" : srPaused ? "paused" : "listening",
-               (unsigned long)voiceWakes, (unsigned long)voiceCmds, (unsigned long)voiceTimeouts);
-  } else if (lower == "listen on" || lower == "listen off") {
-    listenOn = (lower == "listen on");
-    prefs.putBool("listen", listenOn);
-    if (listenOn && !voiceOn) { voiceOn = true; prefs.putBool("voice", true); voiceStart(); voiceResume(); }
-    Out.printf("Listening for \"Hi ESP\" %s (push-to-talk always works)\n", listenOn ? "ON" : "OFF");
-    if (screen == SCREEN_VOICE) renderVoicePage();
-    updateClock(true);
+  } else if (lower == "voice" || lower.startsWith("voice o") || lower.startsWith("listen")) {
+    Out.printf("\"Hi ESP\" was removed in 1.9.0 - push-to-talk: hold the clock or BOOT. Mic feed %s\n",
+               !srRunning ? "not running" : srPaused ? "paused (asleep)" : "running");
   } else if (lower.startsWith("gemini key ")) {
     gemKey = in.substring(11); gemKey.trim();
     prefs.putString("gemKey", gemKey);
@@ -7126,7 +6758,7 @@ void handleCommand(String in) {
     Out.printf("Gemini key saved (%u characters)\n", (unsigned)gemKey.length());
   } else if (lower == "gemini key clear") {
     gemKey = ""; prefs.remove("gemKey"); gemByeReq = true;
-    Out.println("Gemini key removed: \"Hi ESP\" uses the built-in commands");
+    Out.println("Gemini key removed: push-to-talk is off until a new key is set");
   } else if (lower.startsWith("gemini model ")) {
     gemModel = in.substring(13); gemModel.trim();
     prefs.putString("gemModel", gemModel); gemByeReq = true;
@@ -7145,7 +6777,7 @@ void handleCommand(String in) {
     uint16_t c;
     Out.printf("Gemini: %s, model %s, answers in %s, key %s\n", gemStatus(c).c_str(), gemModel.c_str(), gemLang.c_str(),
                gemKey.length() ? "set" : "not set");
-    Out.printf("  listening for \"Hi ESP\" %s, follow-up %d s, vad %d, session %s, task %s\n", listenOn ? "ON" : "OFF",
+    Out.printf("  push-to-talk, follow-up %d s, vad %d, session %s, task %s\n",
                gemFollowS, gemVad, gemWsOpen ? "open" : "closed", gemTaskUp ? "running" : "not running");
   } else if (lower.startsWith("follow")) {
     String v = in.substring(6); v.trim();
@@ -7185,8 +6817,7 @@ void handleCommand(String in) {
     else Out.println(String("Battery: none") + (usbIn ? " (on USB)" : ""));
     Out.printf("Charge: %d mA to %.2f V\n", chargeReadMa(), chargeReadMv() / 1000.0);
     Out.println(String("Nest: ") + (nestConfigured() ? "set up (nest status for details)" : "not set up"));
-    { uint16_t c; Out.printf("Gemini: %s, \"Hi ESP\" %s, follow-up %d s ('gemini' for details)\n", gemStatus(c).c_str(),
-                             listenOn ? "on" : "off", gemFollowS); }
+    { uint16_t c; Out.printf("Gemini: %s, push-to-talk, follow-up %d s ('gemini' for details)\n", gemStatus(c).c_str(), gemFollowS); }
   } else if (lower.startsWith("chargev")) {
     String a = lower.substring(7); a.trim();
     if (a.length()) {
@@ -7284,7 +6915,6 @@ void setup() {
     if (crashMagic != 0xC10C4E57) { crashMagic = 0xC10C4E57; crashRun = 0; }
     bool crashed = (r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT);
     crashRun = crashed ? crashRun + 1 : 0;
-    if (crashRun >= 3) Serial.println("Voice: held off after 3 crashes in a row (type 'voice start' to try)");
   }
   // the last crash, if one was saved (core dump partition): reason, task, backtrace
   if (esp_core_dump_image_check() == ESP_OK) {
@@ -7328,7 +6958,6 @@ void setup() {
   chimeVol    = constrain(prefs.getInt("chVol", 50), 0, 100);
   micGain     = constrain(prefs.getInt("micGain", 10), 0, 10);
   micBoost    = constrain(prefs.getInt("micBoost", 5), 0, 7);
-  voiceOn     = prefs.getBool("voice", true);
   voiceVol    = constrain(prefs.getInt("voiceVol", 85), 10, 100);
   quietOn     = prefs.getBool("chQt", true);
   quietFrom   = constrain(prefs.getInt("chQF", 22), 0, 23);
